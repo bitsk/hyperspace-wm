@@ -1,0 +1,3 @@
+[workspace]
+members = ["hyperspace-scene", "hyperspace-wm", "xr-shell-raster"]
+resolver = "2"

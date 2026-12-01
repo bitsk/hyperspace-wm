@@ -1,0 +1,16 @@
+[package]
+name = "xr-shell-raster"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+anyhow = "1"
+cosmic-text = "=0.19.0"
+resvg = "=0.45.1"
+hyperspace-scene = { path = "../hyperspace-scene" }
+png = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
+xr-spatial-kit = { version = "=0.2.6", path = "../../xr-spatial-kit" }

@@ -1,0 +1,668 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Dirty shell tiles are rasterized once in premultiplied RGBA and handed to the BGRA atlas.
+mod art;
+use anyhow::{Context, Result, ensure};
+use cosmic_text::{
+    Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FeatureTag, FontSystem, Metrics,
+    Shaping, SwashCache, Weight, Wrap,
+};
+use hyperspace_scene::{ShellPanelNode, Tile};
+use resvg::{tiny_skia as sk, usvg};
+use std::{cell::RefCell, path::Path};
+use xr_component_ipc::Node;
+use xr_spatial_kit::{TextStyle, Theme};
+
+thread_local! {
+    static FONTS: RefCell<(FontSystem, SwashCache)> = RefCell::new((FontSystem::new(), SwashCache::new()));
+}
+
+struct Canvas {
+    pixels: sk::Pixmap,
+    scale: sk::Transform,
+}
+
+pub fn rasterize(
+    tile: Tile<'_>,
+    logical: [u32; 2],
+    raster: [u32; 2],
+    theme: &Theme,
+) -> Result<Vec<u8>> {
+    ensure!(
+        raster.iter().all(|n| (1..=2048).contains(n)),
+        "invalid shell tile size {raster:?}"
+    );
+    let mut canvas = Canvas {
+        pixels: sk::Pixmap::new(raster[0], raster[1]).context("allocate shell tile")?,
+        scale: sk::Transform::from_scale(
+            raster[0] as f32 / logical[0] as f32,
+            raster[1] as f32 / logical[1] as f32,
+        ),
+    };
+    let rect = [0., 0., logical[0] as f32, logical[1] as f32];
+    match tile {
+        Tile::Node(node) => paint_node(&mut canvas, node, rect, theme)?,
+        Tile::ShellPanel(nodes) => {
+            for node in nodes {
+                paint_panel_node(&mut canvas, node, theme)?;
+            }
+        }
+        Tile::Window {
+            width,
+            height,
+            bgra,
+        } => {
+            let mut rgba = bgra.read().to_vec();
+            swap_rb(&mut rgba);
+            let size = sk::IntSize::from_wh(width, height).context("window image dimensions")?;
+            let image = sk::Pixmap::from_vec(rgba, size).context("window image length")?;
+            let [_, _, w, h] = rect;
+            let r = 16f32.min(w * 0.5).min(h * 0.5);
+            let mut path = sk::PathBuilder::new();
+            path.move_to(r, 0.);
+            path.line_to(w - r, 0.);
+            const K: f32 = 0.5522848;
+            let k = r * (1. - K);
+            path.cubic_to(w - k, 0., w, k, w, r);
+            path.line_to(w, h - r);
+            path.cubic_to(w, h - k, w - k, h, w - r, h);
+            path.line_to(r, h);
+            path.cubic_to(k, h, 0., h - k, 0., h - r);
+            path.line_to(0., r);
+            path.cubic_to(0., k, k, 0., r, 0.);
+            path.close();
+            let paint = sk::Paint {
+                shader: sk::Pattern::new(
+                    image.as_ref(),
+                    sk::SpreadMode::Pad,
+                    sk::FilterQuality::Bilinear,
+                    1.,
+                    sk::Transform::from_scale(w / width as f32, h / height as f32),
+                ),
+                ..Default::default()
+            };
+            canvas.pixels.fill_path(
+                &path.finish().context("window clip outline")?,
+                &paint,
+                sk::FillRule::Winding,
+                canvas.scale,
+                None,
+            );
+        }
+        Tile::Transparent => {}
+        Tile::Resize { left } => {
+            let d = if left {
+                "M4 2V14Q4 20 10 20H22"
+            } else {
+                "M20 2V14Q20 20 14 20H2"
+            };
+            let svg = format!(
+                r#"<g stroke="white" fill="none" stroke-linecap="round"><path d="{d}" stroke-width="7" opacity=".06"/><path d="{d}" stroke-width="4" opacity=".14"/><path d="{d}" stroke-width="2" opacity=".65"/></g>"#
+            );
+            canvas.vector([0., 0., 24., 24.], [24, 24], &svg)?;
+        }
+        Tile::Icon(id) => {
+            ensure!(
+                canvas.symbolic([5., 5., 22., 22.], id, theme.colour("foreground"))?,
+                "unrecognized shell control {id}"
+            );
+        }
+    }
+    let mut pixels = canvas.pixels.take();
+    swap_rb(&mut pixels);
+    Ok(pixels)
+}
+
+fn swap_rb(pixels: &mut [u8]) {
+    for px in pixels.chunks_exact_mut(4) {
+        px.swap(0, 2);
+    }
+}
+
+impl Canvas {
+    fn transform(&self, rect: [f32; 4], width: f32, height: f32) -> sk::Transform {
+        self.scale.pre_concat(sk::Transform::from_row(
+            rect[2] / width,
+            0.,
+            0.,
+            rect[3] / height,
+            rect[0],
+            rect[1],
+        ))
+    }
+    fn svg(&mut self, rect: [f32; 4], tree: &usvg::Tree) {
+        let ts = self.transform(rect, tree.size().width(), tree.size().height());
+        resvg::render(tree, ts, &mut self.pixels.as_mut());
+    }
+    fn vector(&mut self, rect: [f32; 4], size: [u32; 2], body: &str) -> Result<()> {
+        let doc = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}">{body}</svg>"#,
+            size[0], size[1]
+        );
+        self.svg(
+            rect,
+            &usvg::Tree::from_str(&doc, &usvg::Options::default()).context("parse shell symbol")?,
+        );
+        Ok(())
+    }
+    fn text(&mut self, rect: [f32; 4], text: &str, ink: [f32; 4], size: f32) {
+        self.layout_text(rect, text, ink, size, 400, false, "Noto Sans CJK SC", false);
+    }
+    fn text_token(
+        &mut self,
+        rect: [f32; 4],
+        text: &str,
+        ink: [f32; 4],
+        theme: &Theme,
+        name: &str,
+        center: bool,
+    ) {
+        let default = TextStyle {
+            size: theme.font_size,
+            weight: 500,
+            tabular_numbers: false,
+        };
+        let style = theme.typography.get(name).unwrap_or(&default);
+        let family = theme
+            .font_families
+            .first()
+            .map(String::as_str)
+            .unwrap_or("sans-serif");
+        self.layout_text(
+            rect,
+            text,
+            ink,
+            style.size,
+            style.weight as u16,
+            center,
+            family,
+            style.tabular_numbers,
+        );
+    }
+    fn layout_text(
+        &mut self,
+        rect: [f32; 4],
+        text: &str,
+        ink: [f32; 4],
+        size: f32,
+        weight: u16,
+        center: bool,
+        family: &str,
+        tabular: bool,
+    ) {
+        let [x, y, w, h] = rect;
+        let [x, y, w, h] = [
+            x * self.scale.sx,
+            y * self.scale.sy,
+            w * self.scale.sx,
+            h * self.scale.sy,
+        ];
+        let px = size * self.scale.sy;
+        let line = px * 1.25;
+        let [r, g, b, a] = ink.map(|c| (255. * c).round() as u8);
+        FONTS.with_borrow_mut(|(fonts, cache)| {
+            let mut buffer = Buffer::new_empty(Metrics::new(px, line));
+            buffer.set_size(Some(w), Some(line));
+            buffer.set_wrap(Wrap::None);
+            buffer.set_ellipsize(Ellipsize::End(EllipsizeHeightLimit::Lines(1)));
+            let mut attrs = Attrs::new()
+                .family(Family::Name(family))
+                .weight(Weight(weight));
+            if tabular {
+                for tag in [b"tnum", b"lnum"] {
+                    attrs.font_features.set(FeatureTag::new(tag), 1);
+                }
+            }
+            let text = text.replace(['\r', '\n', '\0'], " ");
+            buffer.set_text(
+                &text,
+                &attrs,
+                Shaping::Advanced,
+                Some(if center { Align::Center } else { Align::Left }),
+            );
+            let stride = self.pixels.width() as usize;
+            let left = x.max(0.).ceil() as i32;
+            let top = y.max(0.).ceil() as i32;
+            let right = (x + w).min(self.pixels.width() as f32).ceil() as i32;
+            let bottom = (y + h).min(self.pixels.height() as f32).ceil() as i32;
+            let baseline_offset = (y + (h - line) * 0.5).round() as i32;
+            buffer.draw(
+                fonts,
+                cache,
+                cosmic_text::Color::rgba(r, g, b, a),
+                |gx, gy, _, _, c| {
+                    let (gx, gy) = (x.round() as i32 + gx, baseline_offset + gy);
+                    if gx < left || gx >= right || gy < top || gy >= bottom {
+                        return;
+                    }
+                    let at = (gy as usize * stride + gx as usize) * 4;
+                    let dst = &mut self.pixels.data_mut()[at..at + 4];
+                    let alpha = u32::from(c.a());
+                    for (dst, src) in dst.iter_mut().zip([c.r(), c.g(), c.b(), 255]) {
+                        *dst = ((u32::from(src) * alpha + u32::from(*dst) * (255 - alpha) + 127)
+                            / 255) as u8;
+                    }
+                },
+            );
+        });
+    }
+    fn image(&mut self, rect: [f32; 4], image: sk::PixmapRef<'_>) {
+        let transform = self.transform(rect, image.width() as f32, image.height() as f32);
+        self.pixels.draw_pixmap(
+            0,
+            0,
+            image,
+            &sk::PixmapPaint {
+                quality: sk::FilterQuality::Bilinear,
+                ..Default::default()
+            },
+            transform,
+            None,
+        );
+    }
+    fn icon(&mut self, rect: [f32; 4], id: &str) -> Result<bool> {
+        if self.symbolic(rect, id, [35. / 255., 48. / 255., 71. / 255., 1.])? {
+            return Ok(true);
+        }
+        if let Some(bitmap) = art::icon(id)? {
+            self.image(rect, bitmap.as_ref());
+            return Ok(true);
+        }
+        let Some(path) = icon_path(id)? else {
+            return Ok(false);
+        };
+        let data = std::fs::read(&path).with_context(|| format!("read icon {}", path.display()))?;
+        if path.extension().is_some_and(|e| e == "svg") {
+            let mut options = usvg::Options {
+                resources_dir: path.parent().map(Path::to_path_buf),
+                ..Default::default()
+            };
+            if id.ends_with("symbolic")
+                || [
+                    "window-close",
+                    "window-minimize",
+                    "go-next",
+                    "go-previous",
+                    "preferences-system",
+                    "view-app-grid",
+                ]
+                .contains(&id)
+            {
+                options.style_sheet = Some("svg {color:#233047} path {fill:currentColor}".into());
+            }
+            let tree = usvg::Tree::from_data(&data, &options)
+                .with_context(|| format!("decode SVG icon {}", path.display()))?;
+            self.svg(rect, &tree);
+        } else {
+            let image = sk::Pixmap::decode_png(&data)
+                .with_context(|| format!("decode PNG icon {}", path.display()))?;
+            self.image(rect, image.as_ref());
+        }
+        Ok(true)
+    }
+    fn symbolic(&mut self, rect: [f32; 4], id: &str, ink: [f32; 4]) -> Result<bool> {
+        let Some(name) = id.strip_prefix("ukui-xr-") else {
+            return Ok(false);
+        };
+        let [r, g, b, a] = ink.map(|v| (v * 255.).round() as u8);
+        let colour = format!("#{r:02x}{g:02x}{b:02x}");
+        let mut size = [32, 32];
+        let dynamic;
+        let shape = match name {
+            "launcher" | "more" => {
+                let mut circles = String::new();
+                for &y in if name == "more" {
+                    &[16][..]
+                } else {
+                    &[8, 16, 24][..]
+                } {
+                    for x in [8, 16, 24] {
+                        circles.push_str(&format!(r#"<circle cx="{x}" cy="{y}" r="1.9" fill="currentColor" stroke="none"/>"#));
+                    }
+                }
+                dynamic = circles;
+                &dynamic
+            }
+            "network" | "network-offline" => {
+                let slash = if name == "network-offline" {
+                    r#"<path d="M4 5L28 29"/>"#
+                } else {
+                    ""
+                };
+                dynamic = format!(
+                    r#"<path d="M11.05 22.05a7 7 0 0 1 9.9 0 M6.81 17.81a13 13 0 0 1 18.38 0 M2.56 13.56a19 19 0 0 1 26.88 0"/><circle cx="16" cy="27" r="1.7" fill="currentColor" stroke="none"/>{slash}"#
+                );
+                &dynamic
+            }
+            "wired" => {
+                r#"<rect x="4" y="5" width="24" height="17" rx="2"/><path d="M16 22v6m-6 0h12"/>"#
+            }
+            "audio" | "audio-muted" => {
+                let d = if name == "audio" {
+                    "M21.18 11.70a6 6 0 0 1 0 8.60 M24.66 8.11a11 11 0 0 1 0 15.78"
+                } else {
+                    "M23 12l6 8m0-8-6 8"
+                };
+                dynamic = format!(
+                    r#"<path d="M4 12h6l7-6v20l-7-6H4Z" fill="currentColor" stroke="none"/><path d="{d}"/>"#
+                );
+                &dynamic
+            }
+            "status-settings" => {
+                let mut d = String::from("M");
+                for i in 0..32 {
+                    let a = i as f32 * std::f32::consts::TAU / 32.;
+                    let r = if i % 4 == 0 || i % 4 == 3 { 12.5 } else { 10. };
+                    d.push_str(&format!(
+                        "{:.2},{:.2} ",
+                        16. + r * a.cos(),
+                        16. + r * a.sin()
+                    ));
+                }
+                dynamic = format!(r#"<path d="{d}Z"/><circle cx="16" cy="16" r="4.4"/>"#);
+                &dynamic
+            }
+            "weather-unavailable" => {
+                r#"<path d="M8 24C0 24 1 14 8 14C8 3 25 3 25 15C33 15 32 24 25 24ZM12 28h9"/>"#
+            }
+            "close" => r#"<path d="M10 10l12 12m0-12L10 22"/>"#,
+            "minimize" => r#"<path d="M9 17h14"/>"#,
+            "curve" => r#"<path d="M8 8q8 5 16 0v16q-8-5-16 0Z"/>"#,
+            _ => {
+                let Some(battery) = name.strip_prefix("battery-") else {
+                    return Ok(false);
+                };
+                let (level, badge) = battery.split_once('-').unwrap_or((battery, ""));
+                let level = match level {
+                    "unknown" => 0,
+                    n => match n.parse::<u8>() {
+                        Ok(v @ 0..=100) => v,
+                        _ => return Ok(false),
+                    },
+                };
+                let badge = match badge {
+                    "" => "",
+                    "charging" => r#"<path d="M38.5 8l-4.5 8h4.5l-4 8"/>"#,
+                    "fast-charging" => r#"<path d="M35 8l-4.5 8H35l-4 8M42.5 8 38 16h4.5l-4 8"/>"#,
+                    "plugged" => {
+                        r#"<path d="M34 8v4m6-4v4m-8 0h10m-9 0v4c0 5 8 5 8 0v-4m-4 8v4"/>"#
+                    }
+                    _ => return Ok(false),
+                };
+                size = [44, 32];
+                let x = if badge.is_empty() { 9 } else { 2 };
+                let w = 16. * f32::from(level) / 100.;
+                dynamic = format!(
+                    r#"<g transform="translate({x} 0)"><rect y="8" width="22" height="16" rx="3"/><path d="M24 13v6"/><rect x="3" y="11" width="{w}" height="10" rx="1" fill="currentColor" stroke="none"/></g>{badge}"#
+                );
+                &dynamic
+            }
+        };
+        self.vector(rect,size,&format!(r#"<g color="{colour}" opacity="{}" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">{shape}</g>"#,f32::from(a)/255.))?;
+        Ok(true)
+    }
+}
+
+fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Theme) -> Result<()> {
+    let [x, y, width, height] = item.rect;
+    if matches!(item.node.kind.as_str(), "Card" | "Button" | "Slider") {
+        let [r, g, b, mut a] = theme.colour(&item.node.style_id);
+        let radius = item.radius.clamp(0., width.min(height) * 0.5);
+        let arc = 0.5522848 * radius;
+        let (right, bottom) = (x + width, y + height);
+        let mut path = sk::PathBuilder::new();
+        path.move_to(x + radius, y);
+        path.line_to(right - radius, y);
+        path.cubic_to(
+            right - radius + arc,
+            y,
+            right,
+            y + radius - arc,
+            right,
+            y + radius,
+        );
+        path.line_to(right, bottom - radius);
+        path.cubic_to(
+            right,
+            bottom - radius + arc,
+            right - radius + arc,
+            bottom,
+            right - radius,
+            bottom,
+        );
+        path.line_to(x + radius, bottom);
+        path.cubic_to(
+            x + radius - arc,
+            bottom,
+            x,
+            bottom - radius + arc,
+            x,
+            bottom - radius,
+        );
+        path.line_to(x, y + radius);
+        path.cubic_to(x, y + radius - arc, x + radius - arc, y, x + radius, y);
+        path.close();
+        let path = path.finish().context("shell panel node outline")?;
+        if item.pressed {
+            a += (1. - a) * 0.25;
+        } else if item.hovered {
+            a += (1. - a) * 0.12;
+        }
+        let mut paint = sk::Paint::default();
+        paint.set_color(sk::Color::from_rgba(r, g, b, a).context("shell panel node colour")?);
+        canvas
+            .pixels
+            .fill_path(&path, &paint, sk::FillRule::Winding, canvas.scale, None);
+        if item.rim > 0. {
+            paint.set_color(sk::Color::from_rgba8(255, 255, 255, 40));
+            let stroke = sk::Stroke {
+                width: item.rim,
+                ..Default::default()
+            };
+            canvas
+                .pixels
+                .stroke_path(&path, &paint, &stroke, canvas.scale, None);
+        }
+        if item.node.kind == "Slider" {
+            let fraction = ((item.node.value - item.node.min)
+                / (item.node.max - item.node.min).max(0.0001))
+            .clamp(0., 1.);
+            if let Some(track) = sk::Rect::from_xywh(
+                x + 38.,
+                y + height * 0.5 - 1.,
+                (width - 50.).max(0.) * fraction,
+                2.,
+            ) {
+                paint.set_color(sk::Color::from_rgba8(255, 255, 255, 168));
+                canvas.pixels.fill_rect(track, &paint, canvas.scale, None);
+            }
+        }
+    }
+    paint_node(canvas, item.node, item.rect, theme)
+}
+
+fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -> Result<()> {
+    let [x, y, w, h] = rect;
+    let primary = theme.colour("text.primary");
+    let secondary = theme.colour("text.secondary");
+    let ink = if node.enabled { primary } else { secondary };
+    match node.kind.as_str() {
+        "Button" => {
+            let active = ["button.primary", "dock.active", "dock.active-icon"]
+                .contains(&node.style_id.as_str());
+            let app_icon = ["dock.app-icon", "dock.active-icon"].contains(&node.style_id.as_str());
+            let status_icon = node.style_id == "dock.status-icon";
+            let key = node.style_id == "keyboard.key";
+            let has_icon = !node.icon_id.is_empty();
+            let icon_size = (h - 8.)
+                .min(if app_icon {
+                    48.
+                } else if status_icon {
+                    36.
+                } else {
+                    32.
+                })
+                .max(16.);
+            let icon_x = if node.text.is_empty() {
+                x + (w - icon_size) / 2.
+            } else {
+                x + 10.
+            };
+            if has_icon
+                && !canvas.icon(
+                    [icon_x, y + (h - icon_size) / 2., icon_size, icon_size],
+                    &node.icon_id,
+                )?
+            {
+                canvas.text([icon_x, y + (h - 26.) / 2., icon_size, 28.], "◈", ink, 24.);
+            }
+            let left = if has_icon && !node.text.is_empty() {
+                icon_size + 18.
+            } else {
+                10.
+            };
+            if !node.text.is_empty() {
+                canvas.text_token(
+                    if key {
+                        [x + 4., y + (h - 31.).max(0.) * 0.30, w - 8., h.min(36.)]
+                    } else {
+                        [x + left, y, (w - left - 8.).max(1.), h]
+                    },
+                    &node.text,
+                    if active { [1.; 4] } else { ink },
+                    theme,
+                    if key { "key" } else { "button" },
+                    key,
+                );
+            }
+        }
+        "Slider" => {
+            canvas.vector([x+7., y+(h-22.)/2.,22.,22.],[22,22],r#"<path d="M2 7h4l6-4v16l-6-4H2Z" fill="white"/><path d="M14.64 8a4 4 0 0 1 0 6M16.62 5.74a7 7 0 0 1 0 10.52" stroke="white" stroke-width="1.7" fill="none"/>"#)?;
+        }
+        "Text" => {
+            let token = match node.style_id.as_str() {
+                s if s.starts_with("taskbar.") => s,
+                _ if node.node_id.contains("title") => "title",
+                _ => "body",
+            };
+            canvas.text_token(
+                rect,
+                &node.text,
+                if ["text.secondary", "taskbar.caption"].contains(&node.style_id.as_str()) {
+                    secondary
+                } else {
+                    primary
+                },
+                theme,
+                token,
+                false,
+            );
+        }
+        "Icon" => {
+            if !canvas.icon(rect, &node.icon_id)? {
+                canvas.text(rect, "◈", primary, 24.);
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn icon_path(name: &str) -> Result<Option<std::path::PathBuf>> {
+    use std::{
+        collections::BTreeMap,
+        path::PathBuf,
+        sync::{Mutex, OnceLock},
+    };
+    static CACHE: OnceLock<Mutex<BTreeMap<String, Option<PathBuf>>>> = OnceLock::new();
+    let mut cache = CACHE
+        .get_or_init(|| Mutex::new(BTreeMap::new()))
+        .lock()
+        .map_err(|_| anyhow::anyhow!("icon path cache poisoned"))?;
+    if let Some(path) = cache.get(name) {
+        return Ok(path.clone());
+    }
+    if name.is_empty()
+        || name.len() > 128
+        || !name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"-_.+".contains(&c))
+    {
+        return Ok(None);
+    }
+    let base = std::path::Path::new("/usr/share/icons");
+    let mut themes = Vec::new();
+    if let Ok(theme) = std::env::var("XR_ICON_THEME") {
+        if !theme.contains('/') {
+            themes.push(theme);
+        }
+    }
+    if base.try_exists()? {
+        for item in std::fs::read_dir(base)? {
+            let n = item?.file_name().to_string_lossy().into_owned();
+            if n.to_ascii_lowercase().contains("ukui") || n.to_ascii_lowercase().contains("kylin") {
+                themes.push(n);
+            }
+        }
+    }
+    themes.extend(
+        ["hicolor", "Adwaita", "breeze"]
+            .iter()
+            .map(|s| s.to_string()),
+    );
+    let mut found = None;
+    'search: for theme in themes {
+        for size in [
+            "scalable", "256x256", "128x128", "64x64", "48x48", "32x32", "symbolic",
+        ] {
+            for context in [
+                "apps",
+                "places",
+                "actions",
+                "status",
+                "devices",
+                "categories",
+                "mimetypes",
+            ] {
+                for extension in ["svg", "png"] {
+                    for id in [name.to_string(), format!("{name}-symbolic")] {
+                        let p = base
+                            .join(&theme)
+                            .join(size)
+                            .join(context)
+                            .join(format!("{id}.{extension}"));
+                        if p.try_exists()? && p.is_file() {
+                            found = Some(p);
+                            break 'search;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if found.is_none() {
+        for ext in ["svg", "png"] {
+            let p = std::path::Path::new("/usr/share/pixmaps").join(format!("{name}.{ext}"));
+            if p.try_exists()? && p.is_file() {
+                found = Some(p);
+                break;
+            }
+        }
+    }
+    if let Some(path) = &found {
+        println!("XR_ICON_RESOURCE id={name} path={}", path.display());
+    }
+    cache.insert(name.into(), found.clone());
+    Ok(found)
+}
+
+#[test]
+fn atlas_preserves_premultiplied_channels() {
+    let mut canvas = Canvas {
+        pixels: sk::Pixmap::new(3, 1).unwrap(),
+        scale: sk::Transform::identity(),
+    };
+    canvas.vector([0.,0.,3.,1.],[3,1], r#"<rect width="1" height="1" fill="red" opacity="0.5"/><rect x="1" width="1" height="1" fill="blue"/>"#).unwrap();
+    let mut pixels = canvas.pixels.take();
+    swap_rb(&mut pixels);
+    assert_eq!(pixels, [0, 0, 128, 128, 255, 0, 0, 255, 0, 0, 0, 0]);
+}

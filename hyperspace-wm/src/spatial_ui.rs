@@ -1,0 +1,1867 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use hyperspace_scene::spatial::{Frame, add, dot, scale, sub};
+use hyperspace_scene::{Geometry, ShellPanelNode, SurfaceSource, Tile};
+use xr_spatial_kit::taskbar;
+
+const WINDOW_ARC: f32 = std::f32::consts::PI / 6.;
+#[derive(Clone)]
+enum Source {
+    Orbit(bool),
+    Node(u64, String),
+    Window(String),
+    Grab(String),
+    Orb(String),
+    Close(String),
+    Minimize(String),
+    Curve(String),
+    Resize(String, bool),
+    Shadow(Box<Source>),
+}
+struct RayPick {
+    node: Option<(u64, String)>,
+    target: Option<Target>,
+    xy: [f32; 2],
+    distance: f32,
+    normal: [f32; 3],
+    companion: Option<String>,
+}
+struct Draw {
+    id: String,
+    frame: Frame,
+    source: Source,
+    radius: f32,
+    rim: f32,
+    border: f32,
+    material: f32,
+}
+struct ShellPanel<'a> {
+    id: String,
+    frame: Frame,
+    nodes: Vec<ShellPanelNode<'a>>,
+}
+
+fn raster_size(draw: &Draw) -> (u32, u32) {
+    if matches!(draw.source, Source::Shadow(_)) {
+        return (1, 1);
+    }
+    let w = draw.frame.logical[0].round().max(1.) as u32;
+    let h = draw.frame.logical[1].round().max(1.) as u32;
+    if matches!(draw.source, Source::Window(_)) {
+        return (w, h);
+    }
+    let scale = (2048. / w.max(h) as f64).min(2.);
+    (
+        ((w as f64 * scale).round().max(1.)) as u32,
+        ((h as f64 * scale).round().max(1.)) as u32,
+    )
+}
+impl Desktop {
+    pub(super) fn node_policy<'a>(p: &'a Peer, node: &'a Node) -> &'a str {
+        let mut parent = node.parent_id.as_str();
+        for _ in 0..512 {
+            if parent == "root" {
+                break;
+            }
+            let Some(n) = p.nodes.get(parent) else {
+                break;
+            };
+            if n.spatial_panel {
+                return &n.spatial_policy;
+            }
+            parent = &n.parent_id;
+        }
+        &p.root.policy
+    }
+    pub(super) fn panel_command(node: &Node) -> Option<&str> {
+        if !node.visible
+            || !node.enabled
+            || node.parent_id != "root"
+            || !node.spatial_panel
+            || node.spatial_policy != "head_horizon_spawn"
+        {
+            return None;
+        }
+        node.action_id
+            .strip_prefix(xr_protocols::PANEL_WINDOW_CONTROLS)
+            .filter(|panel| !panel.is_empty())
+    }
+    pub(super) fn panel_key(key: &str) -> Option<(u64, &str)> {
+        let (owner, panel) = key.strip_prefix("component:")?.split_once(':')?;
+        Some((owner.parse().ok()?, panel))
+    }
+    fn managed_panel(&self, key: &str) -> Option<(&Peer, &Node)> {
+        let (id, panel) = Self::panel_key(key)?;
+        let peer = self.peers.get(&id)?;
+        let node = peer.nodes.get(panel)?;
+        Self::panel_command(node)?;
+        peer.spawn_frames.get(panel)?;
+        Some((peer, node))
+    }
+    pub(super) fn manipulation_frame(&self, key: &str) -> Option<Frame> {
+        if let Some((p, n)) = self.managed_panel(key) {
+            Some(self.panel_frame(p, n))
+        } else {
+            self.window_frame(key, 0)
+        }
+    }
+    pub(super) fn set_manipulation_geometry(
+        &mut self,
+        key: &str,
+        position: [f32; 3],
+        size: [f32; 2],
+        rotation: [f32; 3],
+    ) {
+        self.moves.remove(key);
+        if let Some(w) = self.windows.get_mut(key) {
+            w.position = position;
+            w.size = size;
+            w.rotation = rotation;
+        } else if let Some((owner, panel)) = Self::panel_key(key) {
+            if let Some(old) = self
+                .peers
+                .get_mut(&owner)
+                .and_then(|p| p.spawn_frames.get_mut(panel))
+            {
+                let mut frame = Frame::new(position, size, old.logical, rotation);
+                if old.curve > 0. {
+                    frame.curve = size[0] / WINDOW_ARC;
+                }
+                *old = frame;
+            }
+        }
+        self.dirty = true;
+    }
+    pub(super) fn toggle_curve(&mut self, key: &str) {
+        if let Some(w) = self.windows.get_mut(key) {
+            w.curved = !w.curved;
+        } else if let Some((owner, panel)) = Self::panel_key(key) {
+            if let Some(frame) = self
+                .peers
+                .get_mut(&owner)
+                .and_then(|p| p.spawn_frames.get_mut(panel))
+            {
+                frame.curve = if frame.curve > 0. {
+                    0.
+                } else {
+                    frame.size[0] / WINDOW_ARC
+                };
+            }
+        }
+        self.changed();
+    }
+    pub(super) fn close_panel(&self, key: &str) -> Result<bool> {
+        let Some((p, n)) = self.managed_panel(key) else {
+            return Ok(false);
+        };
+        p.send_event(
+            &self.session,
+            "ComponentCommand",
+            json!({"endpoint":p.endpoint,"panel":Self::panel_command(n),"intent":"hide"}),
+        )?;
+        Ok(true)
+    }
+    fn companion_keys(&self) -> impl Iterator<Item = String> + '_ {
+        self.windows
+            .iter()
+            .filter(|(_, w)| self.visible_window(w) && w.has_window_controls())
+            .map(|(k, _)| k.clone())
+            .chain(self.peers.values().flat_map(|p| {
+                p.spawn_frames.keys().filter_map(|id| {
+                    Self::panel_command(p.nodes.get(id)?)?;
+                    Some(format!("component:{}:{id}", p.id))
+                })
+            }))
+    }
+    fn panel_frame(&self, p: &Peer, n: &Node) -> Frame {
+        let frame = Frame::new(n.position_m, n.size_m, n.logical_size, n.rotation_degrees);
+        if n.spatial_policy == "head_horizon_spawn" {
+            p.spawn_frames.get(&n.node_id).copied().unwrap_or(frame)
+        } else if n.spatial_policy == "dock_lazy_follow" {
+            self.taskbar_follow.frame(frame)
+        } else {
+            frame
+        }
+    }
+    fn node_base(&self, p: &Peer, node: &Node) -> (Frame, String) {
+        let mut parent = node.parent_id.as_str();
+        for _ in 0..512 {
+            if parent == "root" {
+                break;
+            }
+            let Some(n) = p.nodes.get(parent) else {
+                break;
+            };
+            if n.spatial_panel {
+                return (
+                    self.panel_frame(p, n),
+                    format!("component:{}:{}", p.id, n.node_id),
+                );
+            }
+            parent = &n.parent_id;
+        }
+        (self.root_frame(p), format!("component:{}:root", p.id))
+    }
+    fn window_group(&self, key: &str) -> (String, [f32; 3], f32) {
+        let mut root = key.to_owned();
+        let mut depth = 0;
+        for _ in 0..16 {
+            let w = &self.windows[&root];
+            if w.state["role"].as_str().is_none_or(|r| r == "toplevel") {
+                break;
+            }
+            let Some(parent) = w.state["parent_surface_id"].as_str() else {
+                break;
+            };
+            let key = format!(
+                "{}:{parent}",
+                w.state["window_server_generation"].as_str().unwrap_or("")
+            );
+            if !self.windows.contains_key(&key) {
+                break;
+            }
+            root = key;
+            depth += 1;
+        }
+        (
+            format!("window:{root}"),
+            self.window_frame(&root, 0)
+                .map(|f| f.position)
+                .unwrap_or([0.; 3]),
+            depth as f32 * 0.004,
+        )
+    }
+    pub(super) fn root_frame(&self, p: &Peer) -> Frame {
+        let frame = Frame::new(
+            p.root.position,
+            p.root.size,
+            p.root.logical,
+            p.root.rotation,
+        );
+        if p.root.policy == "dock_lazy_follow" {
+            self.taskbar_follow.frame(frame)
+        } else {
+            frame
+        }
+    }
+    pub fn use_direct_shell_panels(&mut self) {
+        self.direct_shell_panels = true;
+    }
+
+    fn batches_shell_node(&self, peer: &Peer, node: &Node) -> bool {
+        self.direct_shell_panels
+            && peer.role == Some(Role::ShellChrome)
+            && matches!(peer.endpoint.as_str(), "dock" | "system_ui")
+            && matches!(node.kind.as_str(), "Card" | "Button" | "Text" | "Icon" | "Slider")
+    }
+
+    fn node_layout(&self, p: &Peer, node: &Node) -> Option<(Frame, [f32; 4], f32, bool)> {
+        if !node.visible || node.kind == "Group" {
+            return None;
+        }
+        let mut rect = node.rect;
+        if rect[2] <= 0. || rect[3] <= 0. {
+            return None;
+        }
+        let interactive = ["Button", "Slider", "SurfaceReference"].contains(&node.kind.as_str());
+        let mut depth = if interactive {
+            0.008
+        } else if ["Text", "Icon"].contains(&node.kind.as_str()) {
+            0.001
+        } else {
+            0.
+        };
+        depth += self
+            .lifts
+            .get(&(p.id, node.node_id.clone()))
+            .copied()
+            .unwrap_or(0.);
+        let mut parent = node.parent_id.as_str();
+        let mut frame = self.root_frame(p);
+        let mut managed = false;
+        for _ in 0..512 {
+            if parent == "root" {
+                break;
+            }
+            let n = p.nodes.get(parent)?;
+            if !n.visible {
+                return None;
+            }
+            if n.spatial_panel {
+                if n.spatial_policy == "head_horizon_spawn"
+                    && !p.spawn_frames.contains_key(&n.node_id)
+                {
+                    return None;
+                }
+                frame = self.panel_frame(p, n);
+                managed = Self::panel_command(n).is_some();
+                break;
+            }
+            rect[0] += n.rect[0];
+            rect[1] += n.rect[1];
+            if ["Button", "Slider"].contains(&n.kind.as_str()) {
+                depth += 0.008
+                    + self
+                        .lifts
+                        .get(&(p.id, n.node_id.clone()))
+                        .copied()
+                        .unwrap_or(0.);
+            }
+            parent = &n.parent_id;
+        }
+        Some((frame, rect, depth, managed))
+    }
+
+    pub(super) fn node_frame(&self, p: &Peer, node: &Node) -> Option<Frame> {
+        let (frame, rect, depth, managed) = self.node_layout(p, node)?;
+        if self.batches_shell_node(p, node) {
+            return Some(frame.curved_rect(rect, 0.));
+        }
+        if managed {
+            return Some(frame.curved_rect(rect, depth));
+        }
+        let mut child = frame.rect(rect, depth);
+        // Keep taskbar glyphs, trays and hit geometry on the same curved ribbon.
+        if Self::node_policy(p, node) == taskbar::POLICY {
+            child.curve = frame.curve;
+        }
+        Some(child)
+    }
+    /// Only acknowledged, visible, flat top-level focus can become a native layer.
+    pub fn focus_quad_window(&self) -> Option<&str> {
+        if self.focus_applied {
+            self.selected_flat_window()
+        } else {
+            None
+        }
+    }
+
+    fn selected_flat_window(&self) -> Option<&str> {
+        let key = self.focus.as_ref()?;
+        let w = self.windows.get(key)?;
+        (self.visible_window(w) && w.has_window_controls() && !w.curved).then_some(key.as_str())
+    }
+
+    fn window_frame(&self, k: &str, level: u32) -> Option<Frame> {
+        let w = self.windows.get(k)?;
+        if let Some(orbit) = &self.orbit
+            && w.state["parent_surface_id"].is_null()
+            && orbit.active.as_deref() != Some(k)
+        {
+            return None;
+        }
+        let logical = Self::logical(w);
+        if !w.placed {
+            return None;
+        }
+        let mut frame = Frame::new(w.position, w.size, logical, w.rotation);
+        frame.curve = if w.curved { w.size[0] / WINDOW_ARC } else { 0. };
+        if level < 16 && w.state["role"].as_str().is_some_and(|r| r != "toplevel") {
+            if let Some(parent) = w.state["parent_surface_id"].as_str() {
+                let pk = format!("{}:{parent}", w.state["window_server_generation"].as_str()?);
+                if self.orbit.is_some() && !self.windows.contains_key(&pk) {
+                    return None;
+                }
+                if self.windows.contains_key(&pk) {
+                    let parent = self.window_frame(&pk, level + 1)?;
+                    let x = w.state["popup_x"].as_f64().unwrap_or(0.) as f32;
+                    let y = w.state["popup_y"].as_f64().unwrap_or(0.) as f32;
+                    frame = parent.rect([x, y, logical[0], logical[1]], 0.004);
+                }
+            }
+        }
+        Some(frame)
+    }
+    pub(super) fn visible_window(&self, w: &Window) -> bool {
+        !w.minimized
+            && w.placed
+            && w.state["mapped"] != false
+            && w.state["workspace"].as_u64().unwrap_or(0) == self.workspace as u64
+            && w.frame != 0
+    }
+    pub(super) fn companion_frame(&self, k: &str, kind: &str) -> Option<Frame> {
+        let panel = self.managed_panel(k).is_some();
+        if !panel
+            && !self
+                .windows
+                .get(k)
+                .is_some_and(|w| self.visible_window(w) && w.has_window_controls())
+        {
+            return None;
+        }
+        let frame = self.manipulation_frame(k)?;
+        let unit = frame.size[0] / frame.logical[0];
+        let height = 24.;
+        let bar_width = (frame.logical[0] * 0.24).clamp(144., 220.);
+        // Centre the complete companion group instead of the grab capsule alone.
+        let controls_width = if panel { 126. } else { 168. };
+        let bar_x = (frame.logical[0] - bar_width + controls_width) / 2.;
+        let y = frame.logical[1] + 32.;
+        let rect = match kind {
+            "grab" => [bar_x, y - height / 2., bar_width, height],
+            "orb" => [bar_x - 42., y - 16., 32., 32.],
+            "curve" => [bar_x - 84., y - 16., 32., 32.],
+            "minimize" if !panel => [bar_x - 126., y - 16., 32., 32.],
+            "close" => [bar_x - controls_width, y - 16., 32., 32.],
+            "resize-left" => [-30., frame.logical[1] - 12., 24., 24.],
+            "resize-right" => [frame.logical[0] + 6., frame.logical[1] - 12., 24., 24.],
+            _ => return None,
+        };
+        if kind.starts_with("resize-") {
+            return Some(frame.rect(rect, 0.006));
+        }
+        let mut plane = frame;
+        plane.curve = 0.;
+        let lift = self
+            .companion_lifts
+            .get(&format!("{kind}:{k}"))
+            .copied()
+            .unwrap_or(0.);
+        let mut out = plane.rect(rect, 0.008 + lift);
+        out.size[1] = rect[3] * unit;
+        Some(out)
+    }
+    fn draws(&self) -> Vec<Draw> {
+        let mut out = Vec::new();
+        for p in self.peers.values() {
+            for node in self.ordered_nodes(p) {
+                let Some(frame) = self.node_frame(p, node) else {
+                    continue;
+                };
+                if node.kind == "SurfaceReference"
+                    && !self.windows.contains_key(&format!(
+                        "{}:{}",
+                        node.window_server_generation, node.surface_id
+                    ))
+                {
+                    continue;
+                }
+                let button = node.kind == "Button";
+                let icon_button = button
+                    && ["dock.app-icon", "dock.active-icon", "dock.status-icon"]
+                        .contains(&node.style_id.as_str());
+                let glass = node.kind == "Card"
+                    && ["dock.background", "panel.background"].contains(&node.style_id.as_str());
+                let radius = if node.kind == "Text" || node.kind == "Icon" {
+                    0.
+                } else if node.kind == "Slider" {
+                    11.
+                } else if node.style_id == "dock.background" {
+                    node.rect[3] / 2.
+                } else if icon_button {
+                    12.
+                } else if node.style_id.starts_with("dock.") {
+                    node.rect[3] / 2.
+                } else if node.kind == "SurfaceReference" {
+                    16.
+                } else if glass {
+                    20.
+                } else {
+                    12.
+                };
+                out.push(Draw {
+                    id: format!("node:{}:{}", p.id, node.node_id),
+                    frame: if node.style_id == "taskbar.running" {
+                        frame.rect(
+                            [-5., -4., frame.logical[0] + 10., frame.logical[1] + 8.],
+                            0.,
+                        )
+                    } else {
+                        frame
+                    },
+                    source: Source::Node(p.id, node.node_id.clone()),
+                    radius,
+                    rim: if icon_button {
+                        0.75
+                    } else if node.kind == "SurfaceReference" {
+                        2.
+                    } else if button || glass {
+                        1.
+                    } else {
+                        0.
+                    },
+                    border: if icon_button {
+                        0.16
+                    } else if node.style_id == "keyboard.key" {
+                        0.25
+                    } else if node.kind == "SurfaceReference" {
+                        0.5
+                    } else if button {
+                        0.18
+                    } else if glass {
+                        0.22
+                    } else {
+                        0.
+                    },
+                    material: if node.style_id == "taskbar.running" {
+                        6.
+                    } else if glass {
+                        1.
+                    } else if node.kind == "SurfaceReference" {
+                        2.
+                    } else if node.kind == "Slider" {
+                        5.
+                    } else if button || node.kind == "Card" || node.kind == "Slider" {
+                        3.
+                    } else {
+                        0.
+                    },
+                });
+            }
+        }
+        for (k, w) in self.windows.iter().filter(|(_, w)| self.visible_window(w)) {
+            let Some(frame) = self.window_frame(k, 0) else {
+                continue;
+            };
+            out.push(Draw {
+                id: format!("window:{k}"),
+                frame,
+                source: Source::Window(k.clone()),
+                radius: 16.,
+                rim: if w.windowless_files() { 0. } else { 1.5 },
+                border: if w.windowless_files() { 0. } else { 0.5 },
+                material: if w.windowless_files() { 0. } else { 2. },
+            });
+        }
+        // Both measurement arms present the same undecorated client content.
+        // A popup, a second window or component geometry keeps the full scene.
+        if self.single_window_trial
+            && self.orbit_neighbour(true).is_none()
+            && let [draw] = out.as_mut_slice()
+            && matches!(&draw.source, Source::Window(key) if self.selected_flat_window() == Some(key.as_str()))
+        {
+            draw.radius = 0.;
+            draw.rim = 0.;
+            draw.border = 0.;
+            draw.material = 0.;
+            return out;
+        }
+        if let Some(hints) = self.orbit.as_ref().and_then(|orbit| orbit.hints) {
+            for (index, frame) in hints.into_iter().enumerate() {
+                let forward = index == 1;
+                if self.orbit_neighbour(forward).is_some() {
+                    out.push(Draw {
+                        id: if forward {
+                            "orbit:next"
+                        } else {
+                            "orbit:previous"
+                        }
+                        .into(),
+                        source: Source::Orbit(forward),
+                        frame,
+                        radius: 8.,
+                        rim: 1.,
+                        border: 0.22,
+                        material: 1.,
+                    });
+                }
+            }
+        }
+        for k in self.companion_keys() {
+            let expanded =
+                self.focus.as_deref() == Some(&k) || self.expanded_orb.as_deref() == Some(&k);
+            for (kind, source) in [
+                ("grab", Source::Grab(k.clone())),
+                ("orb", Source::Orb(k.clone())),
+                ("resize-left", Source::Resize(k.clone(), true)),
+                ("resize-right", Source::Resize(k.clone(), false)),
+                ("close", Source::Close(k.clone())),
+                ("minimize", Source::Minimize(k.clone())),
+                ("curve", Source::Curve(k.clone())),
+            ] {
+                if !expanded && ["close", "minimize", "curve"].contains(&kind) {
+                    continue;
+                }
+                if let Some(frame) = self.companion_frame(&k, kind) {
+                    let resize = matches!(source, Source::Resize(_, _));
+                    out.push(Draw {
+                        id: format!("{kind}:{k}"),
+                        frame,
+                        source,
+                        radius: match kind {
+                            "grab" => frame.logical[1] / 2.,
+                            _ if resize => 0.,
+                            _ => 16.,
+                        },
+                        rim: if resize { 0. } else { 0.75 },
+                        border: if resize { 0. } else { 0.22 },
+                        material: if resize { 0. } else { 1. },
+                    });
+                }
+            }
+        }
+        let mut decorated = Vec::with_capacity(out.len() * 2);
+        for d in out {
+            let tray = matches!(&d.source, Source::Node(id,key) if
+                ["dock.app-icon","dock.active-icon","dock.status-icon","dock.battery-pill"]
+                    .contains(&self.peers[id].nodes[key].style_id.as_str()));
+            if [1., 2., 3., 5.].contains(&d.material) && !tray {
+                let w = d.frame.logical[0];
+                let h = d.frame.logical[1];
+                let spread = 12.;
+                let elevation = match &d.source {
+                    Source::Node(id, key) if [3., 5.].contains(&d.material) => {
+                        0.008 + self.lifts.get(&(*id, key.clone())).copied().unwrap_or(0.)
+                    }
+                    _ => 0.,
+                };
+                decorated.push(Draw {
+                    id: format!("shadow:{}", d.id),
+                    frame: Frame {
+                        position: add(
+                            sub(d.frame.position, scale(d.frame.normal(), elevation + 0.003)),
+                            scale(d.frame.down, elevation * 0.6 + 0.003),
+                        ),
+                        size: [
+                            d.frame.size[0] * (w + spread * 2.) / w,
+                            d.frame.size[1] * (h + spread * 2.) / h,
+                        ],
+                        logical: [w + spread * 2., h + spread * 2.],
+                        ..d.frame
+                    },
+                    source: Source::Shadow(Box::new(d.source.clone())),
+                    radius: d.radius,
+                    rim: spread,
+                    border: 0.,
+                    material: 4.,
+                });
+            }
+            decorated.push(d);
+        }
+        decorated
+    }
+    fn raster_key(&self, draw: &Draw) -> Value {
+        let state = match &draw.source {
+            Source::Node(id, node) => {
+                let n = &self.peers[id].nodes[node];
+                let window = self
+                    .windows
+                    .get(&format!("{}:{}", n.window_server_generation, n.surface_id));
+                // Geometry, interaction state and slider value live in the SSBO.
+                // Cache keys contain only glyph/icon content and source pixels.
+                json!([
+                    n.kind,
+                    n.text,
+                    n.icon_id,
+                    n.style_id,
+                    n.enabled,
+                    window.map(|w| (w.frame, w.width, w.height))
+                ])
+            }
+            Source::Window(k) => {
+                let w = &self.windows[k];
+                json!([w.frame, w.width, w.height])
+            }
+            Source::Grab(_) | Source::Orbit(_) => Value::Null,
+            Source::Orb(_) => json!("more"),
+            Source::Close(_) => json!("close"),
+            Source::Minimize(_) => json!("minimize"),
+            Source::Curve(_) => json!("curve"),
+            Source::Resize(_, left) => json!(left),
+            Source::Shadow(_) => Value::Null,
+        };
+        json!([draw.frame.logical, state])
+    }
+    fn surface_source(&self, source: &Source) -> SurfaceSource {
+        let referenced;
+        let key = match source {
+            Source::Grab(_) | Source::Orbit(_) => return SurfaceSource::AnalyticGlass,
+            Source::Shadow(_) => return SurfaceSource::ShadowMask,
+            Source::Window(key) => key.as_str(),
+            Source::Node(peer, id) => {
+                let node = &self.peers[peer].nodes[id];
+                if node.kind != "SurfaceReference" {
+                    return SurfaceSource::PanelRaster;
+                }
+                referenced = format!("{}:{}", node.window_server_generation, node.surface_id);
+                referenced.as_str()
+            }
+            Source::Orb(_)
+            | Source::Close(_)
+            | Source::Minimize(_)
+            | Source::Curve(_)
+            | Source::Resize(_, _) => return SurfaceSource::PanelRaster,
+        };
+        if self.external_windows.contains(key) {
+            SurfaceSource::ImportedBuffer(format!("window:{key}"))
+        } else {
+            SurfaceSource::PanelRaster
+        }
+    }
+    fn batched_draw(&self, draw: &Draw) -> bool {
+        let source = match &draw.source {
+            Source::Shadow(base) => base.as_ref(),
+            source => source,
+        };
+        matches!(source, Source::Node(peer, id)
+            if self.batches_shell_node(&self.peers[peer], &self.peers[peer].nodes[id]))
+    }
+
+    fn shell_panels(&self, draws: &[Draw]) -> Vec<ShellPanel<'_>> {
+        if !self.direct_shell_panels {
+            return Vec::new();
+        }
+        let mut groups = BTreeMap::new();
+        for draw in draws {
+            let Source::Node(owner, id) = &draw.source else { continue };
+            let peer = &self.peers[owner];
+            let node = &peer.nodes[id];
+            if !self.batches_shell_node(peer, node) {
+                continue;
+            }
+            let (base, mut rect, _, _) = self.node_layout(peer, node).expect("visible node draw");
+            if node.style_id == "taskbar.running" {
+                rect = [rect[0] - 5., rect[1] - 4., rect[2] + 10., rect[3] + 8.];
+            }
+            let (_, group) = self.node_base(peer, node);
+            let hovered = self.hovers.values().any(|(p, n)| p == owner && n == id);
+            let pressed = self.captures.values().any(|capture|
+                matches!(&capture.target, Target::Node(p, n) if p == owner && n == id));
+            groups.entry(group).or_insert_with(|| (base, Vec::new())).1.push(ShellPanelNode {
+                node, rect, radius: draw.radius, rim: draw.rim, hovered, pressed,
+            });
+        }
+        groups.into_iter().map(|(group, (base, mut nodes))| {
+            let [mut left, mut top, mut right, mut bottom] = [0., 0., base.logical[0], base.logical[1]];
+            for n in &nodes {
+                let [x, y, width, height] = n.rect;
+                left = left.min(x.floor());
+                top = top.min(y.floor());
+                right = right.max((x + width).ceil());
+                bottom = bottom.max((y + height).ceil());
+            }
+            let frame = base.curved_rect([left, top, (right - left).ceil(), (bottom - top).ceil()], 0.);
+            for n in &mut nodes {
+                n.rect[0] -= left;
+                n.rect[1] -= top;
+            }
+            ShellPanel { id: format!("shell-panel:{group}"), frame, nodes }
+        }).collect()
+    }
+
+    pub fn panels(
+        &mut self,
+        rasterize: impl Fn(Tile<'_>, [u32; 2], [u32; 2], &Theme) -> Result<Vec<u8>>,
+        profile: bool,
+    ) -> Result<Option<(&[Panel], bool)>> {
+        if !self.dirty {
+            if !std::mem::take(&mut self.panel_pixels_changed) {
+                return Ok(None);
+            }
+            for (key, damage) in std::mem::take(&mut self.pending_damage) {
+                let index = self.native_window_panels[&key];
+                self.prepared_panels[index].damage = Some(damage);
+            }
+            return Ok(Some((&self.prepared_panels, false)));
+        }
+        self.dirty = false;
+        self.panel_pixels_changed = false;
+        self.native_window_panels.clear();
+        let started = std::time::Instant::now();
+        let theme = ukui_theme();
+        let mut panels = std::mem::take(&mut self.prepared_panels);
+        panels.clear();
+        let draws = self.draws();
+        let mut live: BTreeSet<_> = draws.iter().map(|d| d.id.clone()).collect();
+        let mut updates = Vec::new();
+        for shell in self.shell_panels(&draws) {
+            let logical = shell.frame.logical.map(|n| n as u32);
+            let scale = (2048. / logical[0].max(logical[1]) as f64).min(2.);
+            let [width, height] = logical.map(|n| (n as f64 * scale).round().max(1.) as u32);
+            let key = json!([logical, shell.nodes.iter().map(|n| {
+                let widget = n.node;
+                json!([widget.kind, widget.text, widget.icon_id, widget.style_id, widget.enabled,
+                    widget.value, widget.min, widget.max, n.rect, n.radius, n.rim, n.hovered, n.pressed])
+            }).collect::<Vec<_>>()]);
+            let cached = self.raster_cache.get(&shell.id).and_then(|entries| entries.front());
+            let pixels = match cached {
+                Some((old, pixels)) if old == &key => Arc::clone(pixels),
+                _ => {
+                    let pixels = Arc::new(PanelPixels::Owned(rasterize(
+                        Tile::ShellPanel(&shell.nodes), logical, [width, height], theme,
+                    )?));
+                    updates.push((shell.id.clone(), key, Arc::clone(&pixels)));
+                    pixels
+                }
+            };
+            live.insert(shell.id.clone());
+            panels.push(Panel { id: shell.id, width, height, bgra: pixels, damage: None });
+        }
+        self.raster_cache.retain(|id, _| live.contains(id));
+        for (id, key, pixels) in updates {
+            self.raster_cache.insert(id, VecDeque::from([(key, pixels)]));
+        }
+        let mut hits = 0usize;
+        let mut misses = 0usize;
+        for draw in draws {
+            if self.batched_draw(&draw) || matches!(
+                self.surface_source(&draw.source),
+                SurfaceSource::ImportedBuffer(_)
+            ) {
+                continue;
+            }
+            if let Source::Window(k) = &draw.source {
+                let w = &self.windows[k];
+                let (width, height) = raster_size(&draw);
+                if (w.width, w.height) == (width, height) {
+                    self.native_window_panels.insert(k.clone(), panels.len());
+                    // The spatial shader clips the rounded outline. A native-size
+                    // window already owns exactly the pixels the atlas needs.
+                    panels.push(Panel {
+                        id: draw.id,
+                        width,
+                        height,
+                        bgra: w.pixels.clone(),
+                        damage: self.pending_damage.remove(k),
+                    });
+                    continue;
+                }
+            }
+            let key = self.raster_key(&draw);
+            if let Some(pixels) = self
+                .raster_cache
+                .get(&draw.id)
+                .and_then(|entries| entries.iter().find(|(k, _)| k == &key))
+                .map(|(_, pixels)| pixels.clone())
+            {
+                let (width, height) = raster_size(&draw);
+                panels.push(Panel {
+                    id: draw.id,
+                    width,
+                    height,
+                    bgra: pixels,
+                    damage: None,
+                });
+                hits += 1;
+                continue;
+            }
+            misses += 1;
+            let width = draw.frame.logical[0].round().max(1.) as u32;
+            let height = draw.frame.logical[1].round().max(1.) as u32;
+            fn window_tile(window: &Window) -> Tile<'_> {
+                Tile::Window {
+                    width: window.width,
+                    height: window.height,
+                    bgra: &window.pixels,
+                }
+            }
+            let tile = match &draw.source {
+                Source::Node(id, key) => {
+                    let node = &self.peers[id].nodes[key];
+                    if node.kind == "SurfaceReference" {
+                        let key = format!("{}:{}", node.window_server_generation, node.surface_id);
+                        self.windows
+                            .get(&key)
+                            .map_or(Tile::Transparent, window_tile)
+                    } else {
+                        Tile::Node(node)
+                    }
+                }
+                Source::Window(key) => window_tile(&self.windows[key]),
+                Source::Grab(_) | Source::Shadow(_) | Source::Orbit(_) => Tile::Transparent,
+                Source::Resize(_, left) => Tile::Resize { left: *left },
+                Source::Orb(_) => Tile::Icon("ukui-xr-more"),
+                Source::Close(_) => Tile::Icon("ukui-xr-close"),
+                Source::Minimize(_) => Tile::Icon("ukui-xr-minimize"),
+                Source::Curve(_) => Tile::Icon("ukui-xr-curve"),
+            };
+            let (raster_w, raster_h) = raster_size(&draw);
+            let pixels = Arc::new(PanelPixels::Owned(rasterize(
+                tile,
+                [width, height],
+                [raster_w, raster_h],
+                theme,
+            )?));
+            let variants = if matches!(&draw.source, Source::Node(id,node) if ["Button","Slider"].contains(&self.peers[id].nodes[node].kind.as_str()))
+            {
+                3
+            } else {
+                1
+            };
+            let entries = self.raster_cache.entry(draw.id.clone()).or_default();
+            while entries.len() >= variants {
+                entries.pop_front();
+            }
+            entries.push_back((key, pixels.clone()));
+            panels.push(Panel {
+                id: draw.id,
+                width: raster_w,
+                height: raster_h,
+                bgra: pixels,
+                damage: None,
+            });
+        }
+        let elapsed = started.elapsed();
+        if profile || elapsed.as_millis() >= 8 {
+            eprintln!(
+                "XR_UI_RASTER panels={} hits={hits} misses={misses} elapsed_us={}",
+                panels.len(),
+                elapsed.as_micros()
+            );
+        }
+        ensure!(panels.len() <= 2048, "draw limit exceeded");
+        // Embedded SurfaceReference nodes bake a separate scaled image. Keep the
+        // full raster path for their source windows, including offscreen references.
+        for node in self.peers.values().flat_map(|peer| peer.nodes.values()) {
+            if node.kind == "SurfaceReference" {
+                self.native_window_panels.remove(&format!(
+                    "{}:{}",
+                    node.window_server_generation, node.surface_id
+                ));
+            }
+        }
+        self.pending_damage.clear();
+        self.prepared_panels = panels;
+        Ok(Some((&self.prepared_panels, true)))
+    }
+    pub fn prepared_panels(&self) -> &[Panel] { &self.prepared_panels }
+    pub fn panel_poses(&self) -> Vec<Geometry> {
+        let theme = ukui_theme();
+        let draws = self.draws();
+        let mut geometry: Vec<_> = self.shell_panels(&draws).into_iter().map(|shell| Geometry {
+            source: SurfaceSource::PanelRaster,
+            id: shell.id.clone(),
+            frame: shell.frame,
+            radius: 0.,
+            rim: 0.,
+            border: 0.,
+            material: 0.,
+            anchor: shell.frame.position,
+            group: shell.id,
+            layer: 0.,
+            tint: [1.; 4],
+            controls: [0.; 4],
+        }).collect();
+        geometry.extend(draws.into_iter()
+            .filter(|draw| !self.batched_draw(draw))
+            .map(|d| {
+                let original = if let Source::Shadow(base) = &d.source {
+                    base.as_ref()
+                } else {
+                    &d.source
+                };
+                let (anchor, group, mut layer) = match original {
+                    Source::Node(id, node) => {
+                        let p = &self.peers[id];
+                        let (base, group) = self.node_base(p, &p.nodes[node]);
+                        (
+                            base.position,
+                            group,
+                            dot(sub(d.frame.position, base.position), base.normal()),
+                        )
+                    }
+                    Source::Orbit(_) => (d.frame.position, d.id.clone(), 0.),
+                    Source::Window(k) => {
+                        let (group, anchor, layer) = self.window_group(k);
+                        (anchor, group, layer)
+                    }
+                    Source::Grab(k)
+                    | Source::Orb(k)
+                    | Source::Close(k)
+                    | Source::Minimize(k)
+                    | Source::Curve(k)
+                    | Source::Resize(k, _) => {
+                        let (group, anchor, layer) = if let Some((p, n)) = self.managed_panel(k) {
+                            (k.clone(), self.panel_frame(p, n).position, 0.)
+                        } else {
+                            self.window_group(k)
+                        };
+                        (anchor, group, layer + 0.008 + self.companion_lifts.get(d.id.strip_prefix("shadow:").unwrap_or(&d.id)).copied().unwrap_or(0.))
+                    }
+                    Source::Shadow(_) => unreachable!(),
+                };
+                if matches!(d.source, Source::Shadow(_)) && matches!(original, Source::Window(_)) {
+                    layer -= 0.01;
+                }
+                let (tint, controls) = match original {
+                    Source::Node(id,key) => {
+                        let n = &self.peers[id].nodes[key];
+                        let hovered = self.hovers.values().any(|(owner, node)| owner == id && node == key);
+                        let pressed = self.captures.values().any(|c| matches!(&c.target,Target::Node(owner,node) if owner==id && node==key));
+                        let tint = theme.colour(&n.style_id);
+                        (tint, [if hovered {1.} else {0.}, if pressed {1.} else {0.}, ((n.value-n.min)/(n.max-n.min).max(0.0001)).clamp(0.,1.), 0.])
+                    }
+                    _ => {
+                        let hovered = self.companion_hovers.values().any(|id| id == &d.id);
+                        let pressed = self.captures.values().any(|c| match (&c.target,original) {
+                            (Target::Move(a),Source::Grab(b)) | (Target::Orb(a),Source::Orb(b)) |
+                            (Target::Close(a),Source::Close(b)) | (Target::Minimize(a),Source::Minimize(b)) |
+                            (Target::Curve(a),Source::Curve(b)) => a==b,
+                            _ => false,
+                        });
+                        (theme.colour("card"), [if hovered {1.} else {0.},if pressed {1.} else {0.},0.,if matches!(original,Source::Grab(_)){1.}else{0.}])
+                    }
+                };
+                Geometry {
+                    source: self.surface_source(&d.source),
+                    tint, controls,
+                    id: d.id,
+                    frame: d.frame,
+                    radius: d.radius,
+                    rim: d.rim,
+                    border: d.border,
+                    material: d.material,
+                    anchor,
+                    group,
+                    layer,
+                }
+            }));
+        geometry
+    }
+    pub fn animate(&mut self, dt: f32) -> bool {
+        let mut changed = std::mem::take(&mut self.placement_changed);
+        if let Some((eye, _)) = self.horizon_head
+            && !self.moves.is_empty()
+        {
+            let step = Duration::from_secs_f32(dt);
+            self.moves.retain(|key, motion| {
+                let window = self
+                    .windows
+                    .get_mut(key)
+                    .expect("removed windows retire their motion");
+                let (position, done) = motion.advance(step);
+                window.position = position;
+                window.rotation = hyperspace_scene::spatial::user_facing(position, eye);
+                if done {
+                    self.state_dirty = true;
+                }
+                !done
+            });
+            changed = true;
+        }
+        let smoothing = 1. - (-dt / 0.075).exp();
+        for p in self.peers.values() {
+            for n in p
+                .nodes
+                .values()
+                .filter(|n| ["Button", "Slider", "SurfaceReference"].contains(&n.kind.as_str()))
+            {
+                let id = (p.id, n.node_id.clone());
+                let hovered = self.hovers.values().any(|v| v == &id);
+                let pressed = self.captures.values().any(|c| matches!(&c.target, Target::Node(owner,key) if (*owner,key)==(p.id,&n.node_id)));
+                let value = self.lifts.entry(id).or_insert(0.);
+                let target = if pressed {
+                    -0.006
+                } else if hovered {
+                    0.010
+                } else {
+                    0.
+                };
+                let step = (target - *value) * smoothing;
+                if step.abs() > 0.000001 {
+                    *value += step;
+                    changed = true;
+                } else {
+                    changed |= *value != target;
+                    *value = target;
+                }
+            }
+        }
+        let controls: Vec<(String, bool, bool)> = if self.spatial_fast_path {
+            // Companion animation needs only visible window controls. Building
+            // all UI draw geometry (and its theme/hover state) here repeated
+            // the whole scene traversal before the actual render preparation.
+            let mut controls = Vec::new();
+            for key in self.companion_keys() {
+                for kind in ["grab", "orb", "close", "minimize", "curve"] {
+                    if !["grab", "orb"].contains(&kind)
+                        && self.focus.as_ref() != Some(&key)
+                        && self.expanded_orb.as_ref() != Some(&key)
+                    {
+                        continue;
+                    }
+                    let id = format!("{kind}:{key}");
+                    let hovered = self.companion_hovers.values().any(|v| v == &id);
+                    let pressed = self.captures.values().any(|c| match (&c.target, kind) {
+                        (Target::Move(k), "grab")
+                        | (Target::Orb(k), "orb")
+                        | (Target::Close(k), "close")
+                        | (Target::Minimize(k), "minimize")
+                        | (Target::Curve(k), "curve") => k == &key,
+                        _ => false,
+                    });
+                    controls.push((id, hovered, pressed));
+                }
+            }
+            controls
+        } else {
+            self.panel_poses()
+                .into_iter()
+                .filter(|g| {
+                    ["grab:", "orb:", "close:", "minimize:", "curve:"]
+                        .iter()
+                        .any(|p| g.id.starts_with(p))
+                })
+                .map(|g| (g.id, g.controls[0] > 0., g.controls[1] > 0.))
+                .collect()
+        };
+        self.companion_lifts
+            .retain(|id, _| controls.iter().any(|g| &g.0 == id));
+        for (id, hovered, pressed) in controls {
+            let target = if pressed {
+                -0.006
+            } else if hovered {
+                0.010
+            } else {
+                0.
+            };
+            let value = self.companion_lifts.entry(id).or_insert(0.);
+            let next = *value + (target - *value) * smoothing;
+            let next = if (target - next).abs() < 0.000001 {
+                target
+            } else {
+                next
+            };
+            changed |= next != *value;
+            *value = next;
+        }
+        changed
+    }
+    pub fn layout(&self, offset: usize, limit: usize) -> Value {
+        let draws = self.draws();
+        let items:Vec<_>=draws.iter().skip(offset).take(limit.min(32)).map(|d|json!({"id":d.id,"position_m":d.frame.position,"right":d.frame.right,"down":d.frame.down,"normal":d.frame.normal(),"size_m":d.frame.size,"logical_size":d.frame.logical,"curve_radius_m":d.frame.curve,"corner_radius_px":d.radius,"rim_width_px":d.rim,"rim_alpha":d.border,"material":d.material,"rim_alpha_top_left":if d.material==1. {0.28}else{d.border},"rim_alpha_bottom_right":if d.material==1. {0.08}else{d.border},"extrusion_depth_m":match d.material as u32 {1=>0.006,2=>0.003,3=>0.002,_=>0.},"shadow_spread_px":if d.material==4. {d.rim}else{0.}})).collect();
+        json!({"total":draws.len(),"offset":offset,"items":items})
+    }
+    fn target(draw: &Draw) -> Option<Target> {
+        match &draw.source {
+            Source::Node(id, node) => Some(Target::Node(*id, node.clone())),
+            Source::Window(k) => Some(Target::Window(k.clone())),
+            Source::Grab(k) => Some(Target::Move(k.clone())),
+            Source::Orb(k) => Some(Target::Orb(k.clone())),
+            Source::Orbit(forward) => Some(Target::Orbit(*forward)),
+            Source::Close(k) => Some(Target::Close(k.clone())),
+            Source::Minimize(k) => Some(Target::Minimize(k.clone())),
+            Source::Curve(k) => Some(Target::Curve(k.clone())),
+            Source::Resize(k, left) => Some(Target::Resize(k.clone(), *left)),
+            Source::Shadow(_) => None,
+        }
+    }
+    fn capture_frame(&self, c: &Capture) -> Option<Frame> {
+        match &c.target {
+            Target::Node(id, node) => self
+                .peers
+                .get(id)
+                .and_then(|p| p.nodes.get(node).and_then(|n| self.node_frame(p, n))),
+            Target::Window(k) => self.window_frame(k, 0),
+            Target::Close(k) => self.companion_frame(k, "close"),
+            Target::Minimize(k) => self.companion_frame(k, "minimize"),
+            Target::Curve(k) => self.companion_frame(k, "curve"),
+            Target::Orb(k) => self.companion_frame(k, "orb"),
+            Target::Orbit(forward) => self.orbit.as_ref()?.hints.map(|h| h[usize::from(*forward)]),
+            Target::Move(k) => self.companion_frame(k, "grab"),
+            Target::Resize(_, _) => c.resize_frame,
+        }
+    }
+    fn hit_local(
+        &self,
+        frame: Frame,
+        xy: [f32; 2],
+        distance: f32,
+        radius: f32,
+        interactive: bool,
+    ) -> Option<[f32; 2]> {
+        if frame.inside_rounded(xy, radius) {
+            return Some(xy);
+        }
+        if !interactive {
+            return None;
+        }
+        let toward_eye = self
+            .horizon_head
+            .map(|(eye, _)| sub(eye, frame.point(xy, 0.)));
+        let distance = toward_eye.map_or(distance, |v| dot(v, v).sqrt());
+        let minimum = xr_spatial_kit::min_ray_target_m(distance);
+        let slop = std::array::from_fn::<_, 2, _>(|i| {
+            let axis = if i == 0 { frame.right } else { frame.down };
+            let projected = toward_eye.map_or(1., |v| {
+                (1. - (dot(axis, v) / distance.max(0.001)).powi(2))
+                    .max(0.01)
+                    .sqrt()
+            });
+            ((minimum / projected - frame.size[i]).max(0.) * 0.5) * frame.logical[i] / frame.size[i]
+        });
+        if xy[0] >= -slop[0]
+            && xy[1] >= -slop[1]
+            && xy[0] <= frame.logical[0] + slop[0]
+            && xy[1] <= frame.logical[1] + slop[1]
+        {
+            Some([
+                xy[0].clamp(0.001, frame.logical[0] - 0.001),
+                xy[1].clamp(0.001, frame.logical[1] - 0.001),
+            ])
+        } else {
+            None
+        }
+    }
+    // One occlusion/rounding/curve query serves input and visible feedback.
+    fn nearest_ray_pick(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<RayPick> {
+        let mut pick = None;
+        let mut nearest = f32::MAX;
+        let mut nearest_direct = false;
+        let mut nearest_edge = f32::MAX;
+        for draw in self.draws() {
+            if matches!(draw.source, Source::Shadow(_)) {
+                continue;
+            }
+            let target = match &draw.source {
+                Source::Node(id, node) => {
+                    let n = &self.peers[id].nodes[node];
+                    if ["Text", "Icon"].contains(&n.kind.as_str()) {
+                        continue;
+                    }
+                    if n.enabled
+                        && ["Button", "Slider", "SurfaceReference"].contains(&n.kind.as_str())
+                    {
+                        Self::target(&draw)
+                    } else {
+                        // Glass cards and disabled controls occlude pointer input too.
+                        None
+                    }
+                }
+                _ => Self::target(&draw),
+            };
+            let hit_frame = if let Source::Node(id, node) = &draw.source {
+                let p = &self.peers[id];
+                if p.nodes[node].kind == "Slider" {
+                    self.node_frame(p, &p.nodes[node]).unwrap_or(draw.frame)
+                } else {
+                    draw.frame
+                }
+            } else {
+                draw.frame
+            };
+            if let Some((xy, t)) = hit_frame.project(origin, direction) {
+                let effective = self.hit_local(hit_frame, xy, t, draw.radius, target.is_some());
+                let direct = hit_frame.inside_rounded(xy, draw.radius);
+                let edge = hit_frame.rounded_distance_m(xy, draw.radius);
+                let coplanar = (t - nearest).abs() < 0.0001;
+                let better = if coplanar {
+                    (direct && !nearest_direct)
+                        || (direct == nearest_direct && !direct && edge < nearest_edge)
+                } else {
+                    t < nearest
+                };
+                if better && effective.is_some() {
+                    let xy = effective.unwrap();
+                    nearest = t;
+                    nearest_direct = direct;
+                    nearest_edge = edge;
+                    let companion =
+                        (!matches!(draw.source, Source::Node(_, _) | Source::Window(_)))
+                            .then(|| draw.id.clone());
+                    pick = Some(RayPick {
+                        node: match &draw.source {
+                            Source::Node(id, n) => Some((*id, n.clone())),
+                            _ => None,
+                        },
+                        target,
+                        xy,
+                        distance: t,
+                        normal: hit_frame.normal_at(xy),
+                        companion,
+                    });
+                }
+            }
+        }
+        pick
+    }
+
+    pub fn pointer_target(
+        &self,
+        source: &str,
+        origin: [f32; 3],
+        direction: [f32; 3],
+    ) -> Option<String> {
+        if self.captures.contains_key(source) {
+            return Some(format!("capture:{source}"));
+        }
+        let pick = self.nearest_ray_pick(sub(origin, self.ui_offset), direction)?;
+        match pick.target? {
+            Target::Node(owner, id) => Some(format!("node:{owner}:{id}")),
+            Target::Window(id) => Some(format!("window:{id}")),
+            _ => pick.companion,
+        }
+    }
+    pub fn ray_feedback(
+        &self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        source: &str,
+    ) -> Option<hyperspace_scene::spatial::RayFeedback> {
+        if !self.ui_anchor_ready {
+            return None;
+        }
+        let local_origin = sub(origin, self.ui_offset);
+        let (distance, normal, interactive, captured) = if let Some(c) = self.captures.get(source) {
+            let frame = self.capture_frame(c)?;
+            if let Some(g) = &c.grab {
+                (g.distance, frame.normal(), true, true)
+            } else {
+                let (xy, distance) = frame.project(local_origin, direction)?;
+                (distance, frame.normal_at(xy), true, true)
+            }
+        } else {
+            let hit = self.nearest_ray_pick(local_origin, direction)?;
+            (hit.distance, hit.normal, hit.target.is_some(), false)
+        };
+        if !distance.is_finite() || distance <= 0. {
+            return None;
+        }
+        Some(hyperspace_scene::spatial::RayFeedback {
+            distance_m: distance,
+            point_m: add(origin, scale(direction, distance)),
+            normal,
+            interactive,
+            captured,
+        })
+    }
+
+    /// Page an existing component control only when the ray hits its panel.
+    /// The producer remains responsible for bounds/disabled state and content.
+    pub fn controller_page_at(
+        &mut self,
+        source: &str,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        stick: [f32; 2],
+    ) -> Result<bool> {
+        if !self.focused || !self.ui_anchor_ready || !self.captures.is_empty() {
+            return Ok(false);
+        }
+        if stick[0].abs() >= 0.65
+            && stick[0].abs() > stick[1].abs()
+            && self.orbit_neighbour(stick[0] > 0.).is_some()
+        {
+            if !self
+                .last_page
+                .get(source)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+            {
+                self.rotate_orbit(stick[0] > 0.)?;
+                self.last_page.insert(source.to_owned(), Instant::now());
+            }
+            return Ok(true);
+        }
+        let Some(pick) = self.nearest_ray_pick(sub(origin, self.ui_offset), direction) else {
+            return Ok(false);
+        };
+        let Some((owner, node)) = pick.node else {
+            return Ok(false);
+        };
+        if pick
+            .target
+            .as_ref()
+            .and_then(|t| self.target_surface(t))
+            .is_some()
+        {
+            return Ok(false);
+        }
+        let axis = if stick[0].abs() >= stick[1].abs() {
+            stick[0]
+        } else {
+            -stick[1]
+        };
+        if !axis.is_finite()
+            || axis.abs() < 0.65
+            || self
+                .last_page
+                .get(source)
+                .is_some_and(|t| t.elapsed() < Duration::from_millis(280))
+        {
+            return Ok(true);
+        }
+        let peer = &self.peers[&owner];
+        let mut parents = BTreeSet::new();
+        let mut parent = node.as_str();
+        for _ in 0..512 {
+            if parent == "root" {
+                break;
+            }
+            parents.insert(parent);
+            let Some(n) = peer.nodes.get(parent) else {
+                break;
+            };
+            parent = &n.parent_id;
+        }
+        let ids = if axis > 0. {
+            ["page-next", "wifi-next"]
+        } else {
+            ["page-prev", "wifi-prev"]
+        };
+        let target = ids
+            .iter()
+            .filter_map(|id| peer.nodes.get(*id))
+            .find(|n| {
+                n.visible
+                    && n.enabled
+                    && parents.contains(n.parent_id.as_str())
+                    && self.node_frame(peer, n).is_some()
+            })
+            .map(|n| (n.node_id.clone(), [n.rect[2] * 0.5, n.rect[3] * 0.5]));
+        if let Some((node, xy)) = target {
+            self.last_page.insert(source.into(), Instant::now());
+            for phase in ["press", "release"] {
+                self.pointer(Some((Target::Node(owner, node.clone()), xy)), phase, source)?;
+            }
+        }
+        Ok(true)
+    }
+
+    fn host_pointer_blocked(&self, source: &str) -> bool {
+        source == HOST_POINTER_SOURCE
+            && !self.captures.contains_key(source)
+            && self.captures.keys().any(|key| key.starts_with("controller_ray:"))
+    }
+
+    /// Move the legacy seat to the hovered surface before scrolling. A capture
+    /// owns that seat; another hand must not steal its focus or cursor.
+    pub fn controller_scroll_at(
+        &mut self,
+        source: &str,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        delta: [f32; 2],
+    ) -> Result<()> {
+        ensure!(self.focused, "XR session not focused");
+        ensure!(delta.iter().all(|v| v.is_finite()), "invalid scroll delta");
+        if !self.ui_anchor_ready
+            || self.host_pointer_blocked(source)
+            || self.captures.contains_key(source)
+            || self.captures.values().any(|c| c.surface.is_some())
+        {
+            return Ok(());
+        }
+        let pick = self.nearest_ray_pick(sub(origin, self.ui_offset), direction);
+        let hovered = pick
+            .as_ref()
+            .and_then(|p| p.target.as_ref())
+            .and_then(|t| self.target_surface(t));
+        // A UI/occluding panel consumes the ray, never scroll a window behind it.
+        if pick.is_some() && hovered.is_none() {
+            return Ok(());
+        }
+        let Some(key) = hovered.clone().or_else(|| self.focus.clone()) else {
+            return Ok(());
+        };
+        let mut payload = json!({"target":key,"dx":delta[0],"dy":delta[1]});
+        if let Some(pick) = pick {
+            let mut xy = pick.xy;
+            if let Some(Target::Node(owner, node)) = &pick.target {
+                let n = &self.peers[owner].nodes[node];
+                let size = Self::logical(&self.windows[&key]);
+                xy = [xy[0] * size[0] / n.rect[2], xy[1] * size[1] / n.rect[3]];
+            }
+            payload["x"] = json!(xy[0]);
+            payload["y"] = json!(xy[1]);
+        }
+        if self.focus.as_ref() != Some(&key) {
+            self.set_focus(Some(key))?;
+        }
+        if let Some(old) = &self.pending_scroll {
+            if old["target"] == payload["target"] {
+                for axis in ["dx", "dy"] {
+                    payload[axis] = json!(
+                        (old[axis].as_f64().unwrap_or(0.) + payload[axis].as_f64().unwrap_or(0.))
+                            .clamp(-1200., 1200.)
+                    );
+                }
+            }
+        }
+        self.pending_scroll = Some(payload);
+        if self.focus_applied {
+            self.flush_pending_surface_input()?;
+        }
+        Ok(())
+    }
+
+    pub fn ray(
+        &mut self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        phase: &str,
+        source: &str,
+    ) -> Result<()> {
+        self.ray_action(origin, direction, phase, source, 272, false)
+    }
+    pub fn ray_button(
+        &mut self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        phase: &str,
+        source: &str,
+        button: u32,
+    ) -> Result<()> {
+        self.ray_action(origin, direction, phase, source, button, false)
+    }
+    pub fn ray_squeeze(
+        &mut self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        phase: &str,
+        source: &str,
+    ) -> Result<()> {
+        self.ray_action(origin, direction, phase, source, 272, true)
+    }
+    fn ray_action(
+        &mut self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        phase: &str,
+        source: &str,
+        button: u32,
+        squeeze: bool,
+    ) -> Result<()> {
+        ensure!(
+            [272, 273, 274].contains(&button),
+            "unsupported mouse button"
+        );
+        ensure!(
+            ["hover", "press", "drag", "release"].contains(&phase),
+            "unknown pointer phase"
+        );
+        if !self.ui_anchor_ready || !self.focused {
+            return Ok(());
+        }
+        if self.host_pointer_blocked(source) {
+            return Ok(());
+        }
+        if ["drag", "release"].contains(&phase) && !self.captures.contains_key(source) {
+            return Ok(());
+        }
+        if self
+            .captures
+            .get(source)
+            .is_some_and(|c| c.button != button)
+        {
+            return Ok(());
+        }
+        self.pointer_ray = Some(direction);
+        let origin = sub(origin, self.ui_offset);
+        if let Some(c) = self.captures.get(source).cloned() {
+            if phase != "press" && phase != "hover" {
+                if let Target::Move(ref key) = c.target {
+                    self.update_grab(source, key, origin, direction);
+                    return self.pointer_button(Some((c.target, c.start)), phase, source, c.button);
+                }
+                if let Some(frame) = self.capture_frame(&c) {
+                    if let Some((xy, distance)) = frame.project(origin, direction) {
+                        let xy = if matches!(c.target, Target::Resize(..)) {
+                            xy
+                        } else {
+                            self.hit_local(frame, xy, distance, 0., true).unwrap_or(xy)
+                        };
+                        return self.pointer_button(Some((c.target, xy)), phase, source, c.button);
+                    }
+                }
+                // Even if the ray no longer intersects, release the actual
+                // capture owner; never redirect a release to a different node.
+                return self.pointer_button(None, phase, source, c.button);
+            }
+        }
+        let pick = self.nearest_ray_pick(origin, direction);
+        let grabbable = (phase == "press")
+            .then(|| {
+                let hit = pick.as_ref()?;
+                if let Some((id, node)) = &hit.node {
+                    let p = self.peers.get(id)?;
+                    let (_, key) = self.node_base(p, p.nodes.get(node)?);
+                    if self.managed_panel(&key).is_some() {
+                        return Some(key);
+                    }
+                }
+                let target = hit.target.as_ref()?;
+                if let Target::Move(k) | Target::Orb(k) = target {
+                    if self.managed_panel(k).is_some() {
+                        return Some(k.clone());
+                    }
+                }
+                self.grabbable_window(target)
+            })
+            .flatten();
+        let pick_xy = pick.as_ref().map(|p| p.xy);
+        let grab_point = pick
+            .as_ref()
+            .map(|p| (p.distance, add(origin, scale(direction, p.distance))));
+        let (mut hit, hover_companion) = pick
+            .map(|p| (p.target.map(|t| (t, p.xy)), p.companion))
+            .unwrap_or((None, None));
+        if phase == "press" {
+            let join_grab = grabbable.as_ref().is_some_and(|k| {
+                self.captures
+                    .values()
+                    .any(|c| matches!(&c.target, Target::Move(other) if other == k))
+            });
+            if squeeze || (button == 272 && join_grab) {
+                hit = grabbable
+                    .zip(pick_xy)
+                    .map(|(key, xy)| (Target::Move(key), xy));
+            } else if button != 272 {
+                hit = hit.filter(|(t, _)| self.target_surface(t).is_some());
+            }
+        }
+        if phase == "hover" {
+            if let Some(k) = self.expanded_orb.clone() {
+                let within = self.companion_frame(&k, "orb").is_some_and(|f| {
+                    let region = f.rect([-124., -6., 156., 40.], 0.);
+                    region
+                        .project(origin, direction)
+                        .is_some_and(|(xy, _)| region.inside(xy))
+                });
+                if !within {
+                    self.expanded_orb = None;
+                    self.dirty = true;
+                }
+            }
+            if self.companion_hovers.get(source) != hover_companion.as_ref() {
+                if let Some(v) = hover_companion {
+                    self.companion_hovers.insert(source.into(), v);
+                } else {
+                    self.companion_hovers.remove(source);
+                }
+                self.dirty = true;
+            }
+            if !matches!(&hit, Some((Target::Node(_, _), _)))
+                && self.hovers.remove(source).is_some()
+            {
+                self.dirty = true;
+            }
+        }
+        if phase == "press"
+            && hit
+                .as_ref()
+                .and_then(|(t, _)| self.target_surface(t))
+                .is_none()
+        {
+            self.last_clicks.remove(source);
+        }
+        self.pointer_button(hit, phase, source, button)?;
+        if source == HOST_POINTER_SOURCE {
+            self.host_pointer_visible = true;
+        } else if source.starts_with("controller_ray:")
+            && phase == "press"
+            && self.captures.contains_key(source)
+            && !self.captures.contains_key(HOST_POINTER_SOURCE)
+        {
+            self.host_pointer_visible = false;
+        }
+        if phase == "press" {
+            if let Some((distance, point)) = grab_point {
+                let key = self.captures.get(source).and_then(|c| {
+                    if let Target::Move(k) = &c.target {
+                        Some(k.clone())
+                    } else {
+                        None
+                    }
+                });
+                if let Some(key) = key {
+                    if let Some(f) = self.manipulation_frame(&key) {
+                        let delta = sub(point, f.position);
+                        let local_anchor = [
+                            dot(delta, f.right),
+                            dot(delta, f.down),
+                            dot(delta, f.normal()),
+                        ];
+                        self.captures.get_mut(source).unwrap().grab = Some(Grab {
+                            distance,
+                            point,
+                            local_anchor,
+                        });
+                        let grabs: Vec<_> = self
+                            .captures
+                            .values()
+                            .filter(|c| matches!(&c.target,Target::Move(k) if k==&key))
+                            .filter_map(|c| c.grab.as_ref())
+                            .collect();
+                        if grabs.len() == 2 {
+                            let span = dot(
+                                sub(grabs[0].point, grabs[1].point),
+                                sub(grabs[0].point, grabs[1].point),
+                            )
+                            .sqrt();
+                            if span > 0.02 {
+                                self.bimanual.insert(
+                                    key.clone(),
+                                    Bimanual {
+                                        span,
+                                        size: f.size,
+                                        logical: f.logical,
+                                        anchor: scale(
+                                            add(grabs[0].local_anchor, grabs[1].local_anchor),
+                                            0.5,
+                                        ),
+                                    },
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn uniform_scale_bounds(size: [f32; 2], logical: [f32; 2]) -> (f32, f32) {
+        let min = (0.3 / size[0])
+            .max(0.2 / size[1])
+            .max(160. / logical[0])
+            .max(120. / logical[1]);
+        let max = (3. / size[0])
+            .min(2.5 / size[1])
+            .min(2048. / logical[0])
+            .min(1536. / logical[1]);
+        (min.min(max), max)
+    }
+    pub(super) fn resize_companion(&mut self, key: &str, left: bool, c: &Capture, xy: [f32; 2]) {
+        let Some(current) = self.manipulation_frame(key) else {
+            return;
+        };
+        let delta = [
+            (xy[0] - c.start[0]) * if left { -1. } else { 1. },
+            xy[1] - c.start[1],
+        ];
+        let size = if Self::panel_key(key).is_some() {
+            // Virtual keys keep their proportions and their logical layout.
+            let (min, max) = Self::uniform_scale_bounds(c.size, c.logical);
+            let weight = c.size.map(|v| v * v);
+            let factor = (1.
+                + (delta[0] / c.logical[0] * weight[0] + delta[1] / c.logical[1] * weight[1])
+                    / (weight[0] + weight[1]))
+                .clamp(min, max);
+            c.size.map(|v| v * factor)
+        } else {
+            [
+                c.size[0] * (c.logical[0] + delta[0]).clamp(160., 2048.).round() / c.logical[0],
+                c.size[1] * (c.logical[1] + delta[1]).clamp(120., 1536.).round() / c.logical[1],
+            ]
+        };
+        // Keep the opposite top corner anchored, with the same chord correction as a window.
+        let half = WINDOW_ARC / 2.;
+        let (arc_x, arc_z) = if current.curve > 0. {
+            (half.sin() / half, (1. - half.cos()) / (2. * half))
+        } else {
+            (1., 0.)
+        };
+        let f = Frame::new(c.position, c.size, c.logical, c.resize_rotation);
+        let dx = size[0] - c.size[0];
+        let offset = add(
+            scale(f.right, dx * if left { -0.5 } else { 0.5 } * arc_x),
+            add(
+                scale(f.down, (size[1] - c.size[1]) * 0.5),
+                scale(f.normal(), -dx * arc_z),
+            ),
+        );
+        let position = add(c.position, offset);
+        let rotation = self.horizon_head.map_or(c.resize_rotation, |(eye, _)| {
+            hyperspace_scene::spatial::user_facing(position, eye)
+        });
+        self.set_manipulation_geometry(key, position, size, rotation);
+    }
+    pub(super) fn commit_window_resize(
+        &mut self,
+        key: &str,
+        logical: [f32; 2],
+        size: [f32; 2],
+    ) -> Result<()> {
+        if let Some(w) = self.windows.get(key) {
+            let pixels: [u32; 2] =
+                std::array::from_fn(|i| (logical[i] * w.size[i] / size[i]).round() as u32);
+            self.window_intent(
+                json!({"intent":"resize", "surface_id":w.state["surface_id"],
+                "window_server_generation":w.state["window_server_generation"],
+                "width":pixels[0], "height":pixels[1]}),
+            )?;
+            self.changed();
+        }
+        Ok(())
+    }
+    pub(super) fn finish_grab(&mut self, key: &str, commit: bool) -> Result<()> {
+        if let Some(b) = self.bimanual.remove(key) {
+            if commit {
+                self.commit_window_resize(key, b.logical, b.size)?;
+            }
+        }
+        let Some(f) = self.manipulation_frame(key) else {
+            return Ok(());
+        };
+        for c in self
+            .captures
+            .values_mut()
+            .filter(|c| matches!(&c.target,Target::Move(k) if k==key))
+        {
+            if let Some(g) = c.grab.as_mut() {
+                let delta = sub(g.point, f.position);
+                g.local_anchor = [
+                    dot(delta, f.right),
+                    dot(delta, f.down),
+                    dot(delta, f.normal()),
+                ];
+            }
+        }
+        Ok(())
+    }
+    /// Joystick Y changes reach while physical controller translation naturally
+    /// pushes/pulls the grab point. Bounds refer to distance from the eyes.
+    pub fn grab_depth(&mut self, source: &str, delta: f32) -> bool {
+        if let Some(g) = self.captures.get_mut(source).and_then(|c| c.grab.as_mut()) {
+            g.distance = (g.distance + delta).clamp(0.1, 5.);
+            true
+        } else {
+            false
+        }
+    }
+    fn update_grab(&mut self, source: &str, key: &str, origin: [f32; 3], direction: [f32; 3]) {
+        let Some((eye, _)) = self.horizon_head else {
+            return;
+        };
+        let Some(g) = self.captures.get_mut(source).and_then(|c| c.grab.as_mut()) else {
+            return;
+        };
+        g.point = add(origin, scale(direction, g.distance));
+        let mut point = g.point;
+        let mut anchor = g.local_anchor;
+        let Some(frame) = self.manipulation_frame(key) else {
+            return;
+        };
+        let mut size = frame.size;
+        if let Some(b) = self.bimanual.get(key) {
+            let grabs: Vec<_> = self
+                .captures
+                .values()
+                .filter(|c| matches!(&c.target,Target::Move(k) if k==key))
+                .filter_map(|c| c.grab.as_ref())
+                .collect();
+            if grabs.len() == 2 {
+                let d = sub(grabs[0].point, grabs[1].point);
+                let (min, max) = Self::uniform_scale_bounds(b.size, b.logical);
+                let ratio = (dot(d, d).sqrt() / b.span).clamp(min, max);
+                point = scale(add(grabs[0].point, grabs[1].point), 0.5);
+                anchor = scale(b.anchor, ratio);
+                size = b.size.map(|v| v * ratio);
+            }
+        }
+        let mut position = frame.position;
+        for _ in 0..3 {
+            let rotation = hyperspace_scene::spatial::user_facing(position, eye);
+            let f = Frame::new(position, size, [1.; 2], rotation);
+            position = sub(
+                point,
+                add(
+                    scale(f.right, anchor[0]),
+                    add(scale(f.down, anchor[1]), scale(f.normal(), anchor[2])),
+                ),
+            );
+        }
+        let delta = sub(position, eye);
+        let distance = dot(delta, delta).sqrt();
+        if distance < 0.0001 {
+            return;
+        }
+        let position = add(eye, scale(delta, distance.clamp(0.6, 4.) / distance));
+        self.set_manipulation_geometry(
+            key,
+            position,
+            size,
+            hyperspace_scene::spatial::user_facing(position, eye),
+        );
+    }
+}

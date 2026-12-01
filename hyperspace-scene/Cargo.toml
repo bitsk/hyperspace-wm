@@ -1,0 +1,9 @@
+[package]
+name = "hyperspace-scene"
+version = "1.0.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+xr-component-ipc = { path = "../../xr-protocols/component-ipc" }
