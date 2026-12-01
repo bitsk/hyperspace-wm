@@ -18,7 +18,10 @@ use std::{
     sync::Arc,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use xr_component_ipc::{DmabufFeedback, DmabufFrame, DmabufImage, Node, Packet, SeqPacket};
+use xr_component_ipc::{
+    AetherPreset, AetherTheme, CognitiveTransaction, DmabufFeedback, DmabufFrame, DmabufImage,
+    Node, Packet, SemanticPointer, SemanticRay, SemanticScene, SeqPacket,
+};
 use xr_protocols::{CAPABILITIES, Role, message_capability};
 use xr_spatial_kit::Theme;
 
@@ -90,6 +93,7 @@ struct Peer {
     role: Option<Role>,
     capabilities: Vec<String>,
     revision: u64,
+    passive_orbit_surface: Option<String>,
     nodes: BTreeMap<String, Node>,
     spawn_frames: BTreeMap<String, hyperspace_scene::spatial::Frame>,
     root: Root,
@@ -102,7 +106,12 @@ fn accepts_event(capabilities: &[String], kind: &str) -> bool {
 impl Peer {
     // Replies retain their request ID, including handshake and capability errors.
     fn send(&self, session: &str, kind: &str, request: &str, payload: Value) -> Result<()> {
-        self.socket.send(&json!({"type":kind,"request_id":request,"session_generation":session,"component_id":self.id.to_string(),"component_generation":self.generation,"payload":payload}),&[])
+        let packet = json!({"type":kind,"request_id":request,"session_generation":session,"component_id":self.id.to_string(),"component_generation":self.generation,"payload":payload});
+        if self.role == Some(Role::CognitiveAgent) || kind == "AetherThemeChanged" {
+            self.socket.send_nowait(&packet)
+        } else {
+            self.socket.send(&packet, &[])
+        }
     }
     fn send_event(&self, session: &str, kind: &str, payload: Value) -> Result<bool> {
         if !accepts_event(&self.capabilities, kind) {
@@ -224,12 +233,19 @@ struct PreviousPlacement {
     motion: Option<crate::motion::WindowMotion>,
 }
 
+struct SpatialUndo {
+    placements: BTreeMap<String, PreviousPlacement>,
+    geometry: BTreeMap<String, [f32; 2]>,
+    theme: Option<AetherTheme>,
+}
+
 #[derive(Default)]
-struct SpatialUndoStack(Vec<BTreeMap<String, PreviousPlacement>>);
+struct SpatialUndoStack(Vec<SpatialUndo>);
 
 impl SpatialUndoStack {
     fn forget_surface(&mut self, key: &str) {
-        self.0.retain(|transaction| !transaction.contains_key(key));
+        self.0
+            .retain(|transaction| !transaction.placements.contains_key(key));
     }
 }
 
@@ -250,6 +266,15 @@ pub struct Desktop {
     windows: BTreeMap<String, Window>,
     moves: BTreeMap<String, crate::motion::WindowMotion>,
     undo: SpatialUndoStack,
+    aether_theme: Option<AetherTheme>,
+    aether_restore_serial: u64,
+    aether_presets: Vec<AetherPreset>,
+    aether_generated: bool,
+    semantic_subscribers: BTreeSet<u64>,
+    semantic_rays: BTreeMap<SemanticPointer, SemanticRay>,
+    semantic_sent: Option<(Instant, SemanticScene)>,
+    semantic_dirty: bool,
+    view_bounds: Option<[f32; 2]>,
     orbit: Option<orbit::Orbit>,
     placement_changed: bool,
     revision: u64,
@@ -295,6 +320,8 @@ pub struct Desktop {
     expanded_orb: Option<String>,
     companion_hovers: BTreeMap<String, String>,
     companion_lifts: BTreeMap<String, f32>,
+    agent_skin: xr_agent_avatar::Skin,
+    agent_presence: Option<(u64, xr_agent_avatar::Presence, Option<String>)>,
     raster_cache: BTreeMap<String, VecDeque<(Value, Arc<PanelPixels>)>>,
     stats: Value,
 }
@@ -430,6 +457,15 @@ impl Desktop {
             windows: BTreeMap::new(),
             moves: BTreeMap::new(),
             undo: SpatialUndoStack::default(),
+            aether_theme: None,
+            aether_restore_serial: 0,
+            aether_presets: Vec::new(),
+            aether_generated: false,
+            semantic_subscribers: BTreeSet::new(),
+            semantic_rays: BTreeMap::new(),
+            semantic_sent: None,
+            semantic_dirty: false,
+            view_bounds: None,
             orbit: None,
             placement_changed: false,
             revision: 0,
@@ -475,6 +511,8 @@ impl Desktop {
             expanded_orb: None,
             companion_hovers: BTreeMap::new(),
             companion_lifts: BTreeMap::new(),
+            agent_skin: xr_agent_avatar::Skin::default(),
+            agent_presence: None,
             raster_cache: BTreeMap::new(),
             stats: json!({"connections":0,"disconnects":0,"scene_transactions":0,"shm_commits":0,"buffer_releases":0,"input_events":0,"cancellations":0,"protocol_errors":0,"focus_changes":0}),
         })
@@ -485,6 +523,7 @@ impl Desktop {
     fn changed(&mut self) {
         self.state_dirty = true;
         self.dirty = true;
+        self.semantic_dirty = true;
     }
     pub fn summary(&self) -> Value {
         json!({"stats":self.stats,"state_revision":self.revision.to_string(),"window_count":self.windows.len(),"component_count":self.peers.len(),"workspace":self.workspace,"focus_epoch":self.focus_epoch.to_string(),"focus_applied":self.focus_applied,"capture_active":!self.captures.is_empty(),"capture_count":self.captures.len()})
@@ -608,6 +647,7 @@ impl Desktop {
                     role: None,
                     capabilities: Vec::new(),
                     revision: 0,
+                    passive_orbit_surface: None,
                     nodes: BTreeMap::new(),
                     spawn_frames: BTreeMap::new(),
                     root: Root::default(),
@@ -694,10 +734,23 @@ impl Desktop {
             self.revision += 1;
             self.broadcast("StateChanged", self.snapshot());
         }
+        self.publish_semantic_scene()?;
         Ok(())
     }
     fn disconnect(&mut self, p: &Peer) -> Result<()> {
         self.count("disconnects");
+        if self
+            .agent_presence
+            .as_ref()
+            .is_some_and(|state| state.0 == p.id)
+        {
+            self.agent_presence = None;
+        }
+        self.semantic_subscribers.remove(&p.id);
+        if self.semantic_subscribers.is_empty() {
+            self.semantic_sent = None;
+            self.semantic_rays.clear();
+        }
         if self.system_owner == p.id {
             self.system = json!({});
             self.system_owner = 0;
@@ -851,6 +904,84 @@ impl Desktop {
             "missing_capability: {capability}"
         );
         match kind {
+            "CognitiveOrbitCard" | "CognitiveOrbitDelta" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                if kind == "CognitiveOrbitCard" {
+                    self.upsert_passive_orbit(p, serde_json::from_value(payload.clone())?)?;
+                } else {
+                    self.patch_passive_orbit(p, serde_json::from_value(payload.clone())?)?;
+                }
+                p.send(&self.session, "CognitiveOrbitApplied", request, json!({}))?;
+            }
+            "GetCognitiveView" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                ensure!(payload == &json!({}), "view query takes no parameters");
+                p.send(
+                    &self.session,
+                    "CognitiveView",
+                    request,
+                    json!(self.cognitive_fov()),
+                )?;
+            }
+            "SubscribeSemanticScene" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                ensure!(payload == &json!({}), "subscription takes no parameters");
+                let scene = self.semantic_scene();
+                p.send(&self.session, "SemanticScene", request, json!(&scene))?;
+                if self.semantic_subscribers.is_empty() {
+                    self.semantic_sent = Some((Instant::now(), scene));
+                    self.semantic_dirty = false;
+                }
+                self.semantic_subscribers.insert(p.id);
+            }
+            "CognitiveTransaction" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                let transaction: CognitiveTransaction = serde_json::from_value(payload.clone())?;
+                self.apply_cognitive_transaction(transaction)?;
+                p.send(&self.session, "CognitiveApplied", request, json!({}))?;
+            }
+            "SpatialUndo" => {
+                ensure!(
+                    matches!(p.role, Some(Role::CognitiveAgent | Role::ShellChrome)),
+                    "wrong_role"
+                );
+                ensure!(payload == &json!({}), "undo takes no parameters");
+                self.undo_layout()?;
+                p.send(&self.session, "CognitiveApplied", request, json!({}))?;
+            }
+            "GetAetherTheme" => {
+                ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
+                p.send(
+                    &self.session,
+                    "AetherTheme",
+                    request,
+                    json!(&self.aether_theme),
+                )?;
+            }
+            "GetAetherPresets" => {
+                ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
+                p.send(
+                    &self.session,
+                    "AetherPresets",
+                    request,
+                    json!(&self.aether_presets),
+                )?;
+            }
+            "SetAetherPreset" => {
+                ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
+                self.apply_cognitive_transaction(CognitiveTransaction {
+                    placements: Vec::new(),
+                    theme: Some(AetherTheme::Official {
+                        id: serde_json::from_value(payload.clone())?,
+                    }),
+                })?;
+                p.send(
+                    &self.session,
+                    "AetherTheme",
+                    request,
+                    json!(&self.aether_theme),
+                )?;
+            }
             "GetTopology" => p.send(
                 &self.session,
                 "Topology",
@@ -1264,6 +1395,7 @@ impl Desktop {
                 }
                 self.state_dirty = true;
                 self.dirty |= layout_changed;
+                self.semantic_dirty |= layout_changed;
                 p.send(
                     &self.session,
                     "WindowAccepted",
@@ -1596,6 +1728,41 @@ impl Desktop {
                     request,
                     json!({"mode":self.taskbar_follow.mode()}),
                 )?;
+            }
+            "CompanionSkin" => {
+                ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
+                let request_skin: xr_agent_avatar::SkinRequest =
+                    serde_json::from_value(payload.clone())?;
+                self.agent_skin = request_skin.skin;
+                p.send(&self.session, "CompanionApplied", request, json!({}))?;
+            }
+            "CompanionPresence" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                ensure!(
+                    self.agent_presence
+                        .as_ref()
+                        .is_none_or(|state| state.0 == p.id),
+                    "companion is controlled by another agent"
+                );
+                let presence: xr_agent_avatar::Presence = serde_json::from_value(payload.clone())?;
+                let target = match &presence {
+                    xr_agent_avatar::Presence::Deictic {
+                        surface_id,
+                        window_server_generation,
+                    } => {
+                        let key = format!("{window_server_generation}:{surface_id}");
+                        ensure!(
+                            self.windows
+                                .get(&key)
+                                .is_some_and(|window| self.visible_window(window)),
+                            "unknown_surface: companion target is not visible"
+                        );
+                        Some(key)
+                    }
+                    _ => None,
+                };
+                self.agent_presence = Some((p.id, presence, target));
+                p.send(&self.session, "CompanionApplied", request, json!({}))?;
             }
             "SystemState" => {
                 ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
@@ -1946,7 +2113,11 @@ impl Desktop {
             }
             previous.insert(key, old);
         }
-        self.undo.0.push(previous);
+        self.undo.0.push(SpatialUndo {
+            placements: previous,
+            geometry: BTreeMap::new(),
+            theme: None,
+        });
         Ok(())
     }
 
@@ -1956,7 +2127,7 @@ impl Desktop {
             .0
             .pop()
             .context("no spatial transaction to undo")?;
-        for (key, old) in previous {
+        for (key, old) in previous.placements {
             let w = self
                 .windows
                 .get_mut(&key)
@@ -1965,6 +2136,10 @@ impl Desktop {
             w.position = old.position;
             w.rotation = old.rotation;
             w.placed = old.placed;
+            if let Some(&size) = previous.geometry.get(&key) {
+                self.dirty |= w.size != size;
+                w.size = size;
+            }
             if let Some(motion) = old.motion {
                 self.moves.insert(key, motion);
             } else {
@@ -1973,6 +2148,10 @@ impl Desktop {
         }
         self.placement_changed = true;
         self.state_dirty = true;
+        if let Some(theme) = previous.theme {
+            self.aether_restore_serial += 1;
+            self.publish_aether_theme(theme);
+        }
         Ok(())
     }
 
@@ -2135,8 +2314,11 @@ impl Desktop {
         self.dirty |= !self.hovers.is_empty() || !self.companion_hovers.is_empty();
         self.hovers.clear();
         self.companion_hovers.clear();
+        self.semantic_dirty |= !self.semantic_rays.is_empty();
+        self.semantic_rays.clear();
     }
     fn cancel_source(&mut self, source: &str, reason: &str) {
+        self.semantic_ray(source, None);
         self.application_feedback.remove(source);
         if self
             .surface_feedback_source
@@ -2796,6 +2978,8 @@ impl Drop for Desktop {
     }
 }
 
+#[path = "cognitive.rs"]
+mod cognitive;
 #[path = "orbit.rs"]
 mod orbit;
 

@@ -5,6 +5,7 @@ edition = "2024"
 license = "GPL-3.0-or-later"
 
 [dependencies]
+xr-agent-avatar = { path = "../../xr-agent-avatar" }
 anyhow = "1"
 hyperspace-scene = { path = "../hyperspace-scene" }
 libc = "0.2"

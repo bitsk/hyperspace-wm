@@ -13,6 +13,7 @@ fn peer(d: &Desktop, id: u64, scene: Scene) -> Peer {
         role: Some(Role::ShellChrome),
         capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
         revision: 1,
+        passive_orbit_surface: None,
         spawn_frames: BTreeMap::new(),
         nodes: scene
             .widgets
@@ -935,7 +936,11 @@ fn single_window_trial_keeps_grab_geometry_and_reuses_client_pixels() {
     d.windows.insert("test:3".into(), popup);
     let with_popup = d.panel_poses();
     assert!(with_popup.iter().any(|p| p.id == "window:test:3"));
-    assert!(with_popup.iter().any(|p| p.id == "window:test:1" && p.border > 0.));
+    assert!(
+        with_popup
+            .iter()
+            .any(|p| p.id == "window:test:1" && p.border > 0.)
+    );
     assert!(with_popup.len() > 2);
 }
 
@@ -1070,9 +1075,20 @@ fn scene_keeps_imported_buffers_out_of_the_raster_panel_cache() {
         &SurfaceSource::ImportedBuffer("window:test:1".into())
     );
     assert_eq!(source("window:test:2"), &SurfaceSource::PanelRaster);
-    assert!(geometry.iter().any(|s| s.source == SurfaceSource::AnalyticGlass));
-    assert!(geometry.iter().any(|s| s.source == SurfaceSource::ShadowMask));
-    let (panels, _) = d.panels(xr_shell_raster::rasterize, false).unwrap().unwrap();
+    assert!(
+        geometry
+            .iter()
+            .any(|s| s.source == SurfaceSource::AnalyticGlass)
+    );
+    assert!(
+        geometry
+            .iter()
+            .any(|s| s.source == SurfaceSource::ShadowMask)
+    );
+    let (panels, _) = d
+        .panels(xr_shell_raster::rasterize, false)
+        .unwrap()
+        .unwrap();
     assert!(!panels.iter().any(|p| p.id == "window:test:1"));
     assert!(panels.iter().any(|p| p.id == "window:test:2"));
     let dir = d.path.parent().unwrap().to_owned();
@@ -1080,28 +1096,53 @@ fn scene_keeps_imported_buffers_out_of_the_raster_panel_cache() {
     std::fs::remove_dir(dir).unwrap();
 }
 
-
 #[test]
 fn direct_shell_panel_keeps_paint_and_hits_on_the_same_curved_island() {
     let mut d = interaction_desktop();
     d.use_direct_shell_panels();
     let mut scene = Scene::new([340., 72.], [0.34, 0.072], [0., 1.2, -1.5], taskbar::POLICY);
-    scene.push(Widget::spatial_group("ribbon", taskbar::SIDE_LOGICAL, taskbar::SIDE_SIZE,
-        taskbar::LEFT_POSITION).with_spatial_policy(taskbar::POLICY).with_rotation(taskbar::ROTATION));
+    scene.push(
+        Widget::spatial_group(
+            "ribbon",
+            taskbar::SIDE_LOGICAL,
+            taskbar::SIDE_SIZE,
+            taskbar::LEFT_POSITION,
+        )
+        .with_spatial_policy(taskbar::POLICY)
+        .with_rotation(taskbar::ROTATION),
+    );
     scene.push(Widget::card("tray", [0., 0., 340., 72.], "dock.background").parent("ribbon"));
-    scene.push(Widget::button("action", [15., 16., 75., 40.], "Action", "ui:test",
-        "button.secondary").parent("tray"));
+    scene.push(
+        Widget::button(
+            "action",
+            [15., 16., 75., 40.],
+            "Action",
+            "ui:test",
+            "button.secondary",
+        )
+        .parent("tray"),
+    );
     d.peers.insert(1, peer(&d, 1, scene));
     d.changed();
 
     let id = "shell-panel:component:1:ribbon";
-    let panels = d.panels(xr_shell_raster::rasterize, false).unwrap().unwrap().0;
+    let panels = d
+        .panels(xr_shell_raster::rasterize, false)
+        .unwrap()
+        .unwrap()
+        .0;
     let paint = Arc::clone(&panels.iter().find(|p| p.id == id).unwrap().bgra);
     assert!(paint.read().chunks_exact(4).any(|px| px[3] > 0));
     assert!(!panels.iter().any(|p| p.id.starts_with("node:1:")));
 
     let geometry = d.panel_poses();
-    assert_eq!(geometry.iter().filter(|g| g.id.starts_with("shell-panel:")).count(), 1);
+    assert_eq!(
+        geometry
+            .iter()
+            .filter(|g| g.id.starts_with("shell-panel:"))
+            .count(),
+        1
+    );
     let batch = geometry.iter().find(|g| g.id == id).unwrap().frame;
     let peer = &d.peers[&1];
     let control = d.node_frame(peer, &peer.nodes["action"]).unwrap();
@@ -1109,17 +1150,25 @@ fn direct_shell_panel_keeps_paint_and_hits_on_the_same_curved_island() {
     let at = batch.point(uv, 0.);
     close(control.position, at);
     let normal = batch.normal_at(uv);
-    let (xy, _) = control.project(add(at, scale(normal, 0.4)), scale(normal, -1.)).unwrap();
+    let (xy, _) = control
+        .project(add(at, scale(normal, 0.4)), scale(normal, -1.))
+        .unwrap();
     assert!((xy[0] - 37.5).abs() < 0.001 && (xy[1] - 20.).abs() < 0.001);
 
     d.changed();
-    let updated = d.panels(xr_shell_raster::rasterize, false).unwrap().unwrap().0;
-    assert!(Arc::ptr_eq(&paint, &updated.iter().find(|p| p.id == id).unwrap().bgra));
+    let updated = d
+        .panels(xr_shell_raster::rasterize, false)
+        .unwrap()
+        .unwrap()
+        .0;
+    assert!(Arc::ptr_eq(
+        &paint,
+        &updated.iter().find(|p| p.id == id).unwrap().bgra
+    ));
     let dir = d.path.parent().unwrap().to_owned();
     drop(d);
     std::fs::remove_dir(dir).unwrap();
 }
-
 
 #[test]
 fn host_pointer_keeps_capture_and_releases_keys_before_handoff() {
@@ -1185,7 +1234,8 @@ fn host_pointer_keeps_capture_and_releases_keys_before_handoff() {
     assert!(d.host_pointer_visible());
     d.ray_button(origin, center, "press", source, 272).unwrap();
     d.acknowledge_focus(d.focus_epoch, Some("1"), true).unwrap();
-    d.ray_button(origin, center, "release", source, 272).unwrap();
+    d.ray_button(origin, center, "release", source, 272)
+        .unwrap();
     assert_eq!(d.focus.as_deref(), Some("test:1"));
     d.host_key(31, true).unwrap();
     d.host_focus(false).unwrap();
@@ -1198,4 +1248,252 @@ fn host_pointer_keeps_capture_and_releases_keys_before_handoff() {
     let dir = d.path.parent().unwrap().to_owned();
     drop(d);
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn cognitive_layout_staggers_placed_windows_and_undo_restores_the_same_frame_theme() {
+    use xr_component_ipc::{CognitivePlacement, CognitivePose};
+
+    let mut d = interaction_desktop();
+    let initial = AetherTheme::Official {
+        id: AetherPreset::Qingkong,
+    };
+    let new = AetherTheme::Official {
+        id: AetherPreset::Liuxia,
+    };
+    d.configure_aether(
+        initial.clone(),
+        &[AetherPreset::Qingkong, AetherPreset::Liuxia],
+        false,
+    )
+    .unwrap();
+    d.observe_view_bounds([-50., 50.]).unwrap();
+    let before = [
+        (d.windows["test:1"].position, d.windows["test:1"].size),
+        (d.windows["test:2"].position, d.windows["test:2"].size),
+    ];
+
+    let layout = |second: &str| {
+        let place = |target: &str, yaw_deg, start_ms| CognitivePlacement {
+            target: target.into(),
+            pose: CognitivePose {
+                yaw_deg,
+                pitch_deg: 0.,
+                distance_m: 1.5,
+            },
+            width_deg: 24.,
+            start_ms,
+            visible: true,
+        };
+        CognitiveTransaction {
+            placements: vec![place("surface-test.1", 18., 0), place(second, -18., 40)],
+            theme: Some(new.clone()),
+        }
+    };
+    assert!(
+        d.apply_cognitive_transaction(layout("surface-test.3"))
+            .is_err()
+    );
+    assert_eq!(d.aether_theme(), Some(&initial));
+    assert!(d.moves.is_empty());
+    d.apply_cognitive_transaction(layout("surface-test.2"))
+        .unwrap();
+    assert_eq!(d.aether_theme(), Some(&new));
+    d.animate(0.02);
+    assert_ne!(d.windows["test:1"].position, before[0].0);
+    close(d.windows["test:2"].position, before[1].0);
+    d.animate(0.04);
+    assert_ne!(d.windows["test:2"].position, before[1].0);
+
+    d.undo_layout().unwrap();
+    assert_eq!(d.aether_theme(), Some(&initial));
+    assert_eq!(d.aether_restore_serial(), 1);
+    for (i, key) in ["test:1", "test:2"].into_iter().enumerate() {
+        assert_eq!((d.windows[key].position, d.windows[key].size), before[i]);
+    }
+    assert!(d.moves.is_empty());
+}
+
+#[test]
+fn semantic_tap_socket_is_idle_and_coalesces_workspace_changes() {
+    let dir = std::env::temp_dir().join(format!(
+        "xr-semantic-tap-{}-{}",
+        std::process::id(),
+        monotonic()
+    ));
+    let mut d = Desktop::new(&dir.join("shell.sock"), false).unwrap();
+    let connect = |d: &mut Desktop, endpoint: &str, role: Role, capabilities: &[&str]| {
+        let socket = SeqPacket::connect(&d.path).unwrap();
+        socket
+            .send(
+                &json!({
+                    "type":"Hello", "request_id":"1", "payload":{
+                        "protocol_major":2, "endpoint":endpoint, "role":role.name(),
+                        "required_capabilities":capabilities, "optional_capabilities":[]
+                    }
+                }),
+                &[],
+            )
+            .unwrap();
+        d.tick().unwrap();
+        let welcome = socket.recv(0).unwrap().unwrap().message;
+        assert_eq!(welcome["type"], "Welcome");
+        (socket, welcome["payload"].clone())
+    };
+    let send = |socket: &SeqPacket, welcome: &Value, kind: &str, id: &str, payload: Value| {
+        socket
+            .send(
+                &json!({
+                    "type":kind,"request_id":id,"payload":payload,
+                    "session_generation":welcome["session_generation"],
+                    "component_id":welcome["component_id"],
+                    "component_generation":welcome["component_generation"]
+                }),
+                &[],
+            )
+            .unwrap();
+    };
+    let (tap, tap_identity) = connect(
+        &mut d,
+        "tap",
+        Role::CognitiveAgent,
+        &["core.v1", "scene.semantic-tap.v1"],
+    );
+    send(
+        &tap,
+        &tap_identity,
+        "SubscribeSemanticScene",
+        "2",
+        json!({}),
+    );
+    d.tick().unwrap();
+    let first = tap.recv(0).unwrap().unwrap();
+    assert_eq!(first.message["type"], "SemanticScene");
+    assert_eq!(first.message["payload"]["active_workspace"], 0);
+    assert!(first.fds.is_empty());
+
+    let (shell, shell_identity) = connect(
+        &mut d,
+        "shell",
+        Role::ShellChrome,
+        &["core.v1", "workspace.v1"],
+    );
+    std::thread::sleep(Duration::from_millis(210));
+    d.tick().unwrap();
+    assert!(tap.recv(0).unwrap().is_none());
+    send(
+        &shell,
+        &shell_identity,
+        "WorkspaceIntent",
+        "2",
+        json!({"workspace":1}),
+    );
+    d.tick().unwrap();
+    assert_eq!(
+        tap.recv(0).unwrap().unwrap().message["payload"]["active_workspace"],
+        1
+    );
+    send(
+        &shell,
+        &shell_identity,
+        "WorkspaceIntent",
+        "3",
+        json!({"workspace":2}),
+    );
+    d.tick().unwrap();
+    assert!(tap.recv(0).unwrap().is_none());
+    send(
+        &shell,
+        &shell_identity,
+        "WorkspaceIntent",
+        "4",
+        json!({"workspace":3}),
+    );
+    d.tick().unwrap();
+    std::thread::sleep(Duration::from_millis(210));
+    d.tick().unwrap();
+    assert_eq!(
+        tap.recv(0).unwrap().unwrap().message["payload"]["active_workspace"],
+        3
+    );
+    assert!(tap.recv(0).unwrap().is_none());
+}
+
+#[test]
+fn passive_orbit_delta_reuses_geometry_and_disconnect_reclaims_the_native_scene() {
+    use xr_component_ipc::{CognitiveOrbitCard, CognitiveOrbitDelta};
+
+    let dir = std::env::temp_dir().join(format!(
+        "xr-orbit-card-{}-{}",
+        std::process::id(),
+        monotonic()
+    ));
+    let mut d = Desktop::new(&dir.join("shell.sock"), false).unwrap();
+    d.observe_horizon_head([0., 1.6, 0.], [0., 0., 0., 1.]);
+    d.observe_view_bounds([-50., 50.]).unwrap();
+    let mut own = peer(&d, 1, Scene::new([1.; 2], [1.; 2], [0.; 3], "world_locked"));
+    own.role = Some(Role::CognitiveAgent);
+    d.upsert_passive_orbit(
+        &mut own,
+        CognitiveOrbitCard {
+            surface_id: "task".into(),
+            compact: true,
+            lines: vec!["Indexing 1/3".into()],
+        },
+    )
+    .unwrap();
+    d.peers.insert(own.id, own);
+    d.panels(xr_shell_raster::rasterize, false).unwrap();
+    let before = d.panel_poses();
+    let raster = d
+        .prepared_panels()
+        .iter()
+        .find(|p| p.id == "node:1:agent-orbit-line-0")
+        .unwrap()
+        .bgra
+        .clone();
+    assert_eq!(
+        before
+            .iter()
+            .filter(|p| p.id == "node:1:agent-orbit-background")
+            .count(),
+        1
+    );
+
+    let mut own = d.peers.remove(&1).unwrap();
+    d.patch_passive_orbit(
+        &mut own,
+        CognitiveOrbitDelta {
+            surface_id: "task".into(),
+            updates: vec![(0, "Indexing 2/3".into())],
+        },
+    )
+    .unwrap();
+    let updated = &own.nodes["agent-orbit-line-0"];
+    assert_eq!(updated.text, "Indexing 2/3");
+    d.peers.insert(own.id, own);
+
+    d.panels(xr_shell_raster::rasterize, false).unwrap();
+    let after = d.panel_poses();
+    assert!(
+        before
+            .iter()
+            .zip(&after)
+            .all(|(a, b)| a.id == b.id && a.frame == b.frame)
+    );
+    assert_eq!(before.len(), after.len());
+    let new_raster = &d
+        .prepared_panels()
+        .iter()
+        .find(|p| p.id == "node:1:agent-orbit-line-0")
+        .unwrap()
+        .bgra;
+    assert!(!Arc::ptr_eq(&raster, new_raster));
+
+    let removed = d.peers.remove(&1).unwrap();
+    d.disconnect(&removed).unwrap();
+    drop(removed);
+    d.panels(xr_shell_raster::rasterize, false).unwrap();
+    assert!(d.prepared_panels().is_empty());
+    assert!(d.panel_poses().is_empty());
 }

@@ -253,6 +253,7 @@ dependencies = [
  "memmap2",
  "serde",
  "serde_json",
+ "xr-agent-avatar",
  "xr-component-ipc",
  "xr-protocols",
  "xr-shell-raster",
@@ -793,6 +794,14 @@ name = "xmlwriter"
 version = "0.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ec7a2a501ed189703dba8b08142f057e887dfc4b2cc4db2d343ac6376ba3e0b9"
+
+[[package]]
+name = "xr-agent-avatar"
+version = "1.0.0"
+dependencies = [
+ "hyperspace-scene",
+ "serde",
+]
 
 [[package]]
 name = "xr-component-ipc"

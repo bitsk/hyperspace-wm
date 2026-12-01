@@ -79,6 +79,12 @@ impl Desktop {
             span > 0. && span < 180.,
             "invalid binocular horizontal field {bounds:?}"
         );
+        if self.view_bounds.is_none_or(|[left, right]| {
+            (left - bounds[0]).abs().max((right - bounds[1]).abs()) > 0.05
+        }) {
+            self.view_bounds = Some(bounds);
+            self.semantic_dirty = true;
+        }
         if span >= 60. {
             self.leave_orbit();
         } else if let Some((eye, q)) = self.horizon_head {

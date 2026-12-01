@@ -13,6 +13,7 @@ pub(super) struct WindowMotion {
     radii: [f32; 2],
     destination: [f32; 3],
     elapsed: Duration,
+    delay: Duration,
 }
 
 impl WindowMotion {
@@ -49,15 +50,22 @@ impl WindowMotion {
             radii,
             destination: to,
             elapsed: Duration::ZERO,
+            delay: Duration::ZERO,
         })
+    }
+
+    pub(super) fn with_delay(mut self, delay: Duration) -> Self {
+        self.delay = delay;
+        self
     }
 
     pub(super) fn advance(&mut self, dt: Duration) -> ([f32; 3], bool) {
         self.elapsed += dt;
-        if self.elapsed >= Duration::from_millis(320) {
+        let elapsed = self.elapsed.saturating_sub(self.delay);
+        if elapsed >= Duration::from_millis(320) {
             return (self.destination, true);
         }
-        let t = 24. * self.elapsed.as_secs_f32();
+        let t = 24. * elapsed.as_secs_f32();
         let progress = 1. - (1. + t) * (-t).exp();
         let (s, c) = (self.angle * progress).sin_cos();
         let dir = add(scale(self.start_dir, c), scale(self.tangent, s));

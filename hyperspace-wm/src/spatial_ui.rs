@@ -336,6 +336,45 @@ impl Desktop {
         }
     }
 
+    pub fn agent_companion(
+        &self,
+        eyes: [xr_agent_avatar::Eye; 2],
+    ) -> (Option<xr_agent_avatar::Presentation>, Option<&str>) {
+        let Some(dock) = self.peers.values().find(|peer| {
+            peer.endpoint == "dock"
+                && peer.role == Some(Role::ShellChrome)
+                && peer.root.policy == taskbar::POLICY
+        }) else {
+            return (None, None);
+        };
+        let translate = |mut frame: Frame| {
+            frame.position = add(frame.position, self.ui_offset);
+            frame
+        };
+        let visible_frame = |key: &str| {
+            self.windows.get(key).filter(|window| self.visible_window(window))?;
+            self.window_frame(key, 0).map(translate)
+        };
+        let focus = self.focus.as_deref().and_then(visible_frame);
+        let fullscreen_media = self.focus.as_ref()
+            .and_then(|key| self.windows.get(key))
+            .is_some_and(|window| window.state["fullscreen"] == true);
+        let docked = xr_agent_avatar::Presence::Docked;
+        let (presence, target_id) = self.agent_presence.as_ref()
+            .map_or((&docked, None), |(_, state, target)| (state, target.as_deref()));
+        let target = target_id.and_then(visible_frame);
+        let presentation = xr_agent_avatar::present(
+            self.agent_skin,
+            presence,
+            eyes,
+            translate(self.root_frame(dock)),
+            focus,
+            target,
+            fullscreen_media,
+        );
+        (presentation, target.filter(|_| !fullscreen_media).and(target_id))
+    }
+
     fn selected_flat_window(&self) -> Option<&str> {
         let key = self.focus.as_ref()?;
         let w = self.windows.get(key)?;
@@ -1559,6 +1598,11 @@ impl Desktop {
             }
         }
         let pick = self.nearest_ray_pick(origin, direction);
+        if phase == "hover" || phase == "press" {
+            self.semantic_ray(source, pick.as_ref().and_then(|p| {
+                p.target.as_ref().map(|target| (target, p.xy, p.distance))
+            }));
+        }
         let grabbable = (phase == "press")
             .then(|| {
                 let hit = pick.as_ref()?;
