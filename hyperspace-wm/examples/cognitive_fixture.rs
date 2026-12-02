@@ -114,17 +114,28 @@ fn main() -> Result<()> {
                     _ => {
                         let (phase, suffix) =
                             line.split_once(' ').context("expected fixture command")?;
-                        ensure!(matches!(phase, "aim" | "click"), "invalid fixture action");
+                        ensure!(matches!(phase, "aim" | "click" | "tap"), "invalid fixture action");
+                        let (suffix, point) = if phase == "tap" {
+                            let mut parts = suffix.split_whitespace();
+                            let id = parts.next().context("missing panel")?;
+                            let x = parts.next().context("missing x")?.parse::<f32>()?;
+                            let y = parts.next().context("missing y")?.parse::<f32>()?;
+                            ensure!(parts.next().is_none(), "unexpected tap arguments");
+                            (id, Some([x, y]))
+                        } else {
+                            (suffix, None)
+                        };
                         let panel = wm
                             .panel_poses()
                             .into_iter()
                             .find(|p| p.id.ends_with(suffix))
                             .context("fixture panel unavailable")?;
-                        let direction = hyperspace_scene::spatial::sub(panel.frame.position, eye);
+                        let target = point.map_or(panel.frame.position, |xy| panel.frame.point(xy, 0.));
+                        let direction = hyperspace_scene::spatial::sub(target, eye);
                         let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
                         let direction = direction.map(|v| v / length);
                         wm.ray(eye, direction, "hover", "controller_ray:right")?;
-                        if phase == "click" {
+                        if phase != "aim" {
                             for edge in ["press", "release"] {
                                 wm.ray_controller_select(
                                     eye,

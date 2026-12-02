@@ -259,6 +259,8 @@ impl SpatialUndoStack {
 
 pub struct Desktop {
     trusted_snapshot: Option<trusted_gate::Pending>,
+    synapse_channel: Option<SeqPacket>,
+    synapse_prompt: Option<trusted_gate::SynapsePrompt>,
     trusted_controller_seat: bool,
     dmabuf_feedback: Option<DmabufFeedback>,
     dmabuf_imports: Vec<(String, DmabufImage)>,
@@ -335,6 +337,10 @@ pub struct Desktop {
     companion_hovers: BTreeMap<String, String>,
     companion_lifts: BTreeMap<String, f32>,
     agent_skin: xr_agent_avatar::Skin,
+    fullscreen_convergence: bool,
+    snapshot_access: bool,
+    snapshot_events: VecDeque<(u64, &'static str)>,
+    snapshot_event_sequence: u64,
     agent_presence: Option<(u64, xr_agent_avatar::Presence, Option<String>)>,
     raster_cache: BTreeMap<String, VecDeque<(Value, Arc<PanelPixels>)>>,
     stats: Value,
@@ -456,6 +462,8 @@ impl Desktop {
         );
         Ok(Self {
             trusted_snapshot: None,
+            synapse_channel: trusted_gate::inherited_synapse_channel()?,
+            synapse_prompt: None,
             trusted_controller_seat: false,
             dmabuf_feedback: None,
             dmabuf_imports: Vec::new(),
@@ -532,6 +540,10 @@ impl Desktop {
             companion_hovers: BTreeMap::new(),
             companion_lifts: BTreeMap::new(),
             agent_skin: xr_agent_avatar::Skin::default(),
+            fullscreen_convergence: true,
+            snapshot_access: true,
+            snapshot_events: VecDeque::new(),
+            snapshot_event_sequence: 0,
             agent_presence: None,
             raster_cache: BTreeMap::new(),
             stats: json!({"connections":0,"disconnects":0,"scene_transactions":0,"shm_commits":0,"buffer_releases":0,"input_events":0,"cancellations":0,"protocol_errors":0,"focus_changes":0}),
@@ -659,6 +671,7 @@ impl Desktop {
     }
     pub fn tick(&mut self) -> Result<()> {
         self.expire_trusted_snapshot()?;
+        self.poll_synapse_gate();
         while let Some(socket) = self.listener.accept()? {
             let id = self.next_peer;
             self.next_peer += 1;
@@ -1782,6 +1795,35 @@ impl Desktop {
                     request,
                     json!({"mode":self.taskbar_follow.mode()}),
                 )?;
+            }
+            "GetSpatialSettings" | "SetCompanionConvergence" | "SetSnapshotAccess" | "ApplySavedAether" => {
+                ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
+                match kind {
+                    "SetCompanionConvergence" => self.fullscreen_convergence = serde_json::from_value(payload.clone())?,
+                    "SetSnapshotAccess" => {
+                        self.snapshot_access = serde_json::from_value(payload.clone())?;
+                        if !self.snapshot_access {
+                            self.cancel_trusted_snapshot()?;
+                        }
+                    }
+                    "ApplySavedAether" => self.apply_cognitive_transaction(CognitiveTransaction {
+                        placements: Vec::new(), theme: Some(serde_json::from_value(payload.clone())?),
+                    })?,
+                    _ => ensure!(payload.is_null() || payload == &json!({}), "unexpected settings query"),
+                }
+                use xr_agent_avatar::Skin;
+                let skin = match self.agent_skin {
+                    Skin::OpticalCrystalCore => "optical_crystal_core",
+                    Skin::OrigamiSkyBird => "origami_sky_bird",
+                    Skin::PorcelainSpirit => "porcelain_spirit",
+                    Skin::LightOnly => "light_only",
+                };
+                p.send(&self.session, "SpatialSettings", request, json!({
+                    "theme": self.aether_theme, "presets": self.aether_presets,
+                    "skin": skin, "fullscreen_convergence": self.fullscreen_convergence,
+                    "horizontal_fov_deg": self.cognitive_fov(),
+                    "snapshot_access": self.snapshot_access, "snapshot_events": self.snapshot_events,
+                }))?;
             }
             "CompanionSkin" => {
                 ensure!(p.role == Some(Role::ShellChrome), "wrong_role");

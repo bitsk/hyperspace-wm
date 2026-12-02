@@ -388,7 +388,7 @@ impl Desktop {
             focus,
             target,
             progress,
-            fullscreen: fullscreen_media,
+            fullscreen: fullscreen_media && self.fullscreen_convergence,
         })
     }
 

@@ -26,6 +26,35 @@ pub(super) struct Pending {
     receipt: Option<String>,
 }
 
+pub(super) struct SynapsePrompt {
+    digest: String,
+    expires: Instant,
+    focus_epoch: u64,
+    pressed: Option<(String, bool)>,
+}
+
+pub(super) fn inherited_synapse_channel() -> Result<Option<SeqPacket>> {
+    use std::os::fd::{FromRawFd, OwnedFd};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CLAIMED: AtomicBool = AtomicBool::new(false);
+    let Some(raw) = std::env::var_os("XR_SYNAPSE_GATE_FD") else {
+        return Ok(None);
+    };
+    let fd: i32 = raw.to_str().context("invalid Synapse fd")?.parse()?;
+    ensure!(fd >= 3, "invalid Synapse gate fd");
+    if CLAIMED.swap(true, Ordering::AcqRel) {
+        return Ok(None);
+    }
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+    ensure!(
+        flags >= 0 && unsafe { libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC) } == 0,
+        "invalid Synapse gate descriptor"
+    );
+    Ok(Some(SeqPacket::from_connected_fd(unsafe {
+        OwnedFd::from_raw_fd(fd)
+    })?))
+}
+
 fn fresh_receipt() -> Result<String> {
     let mut bytes = [0u8; 24];
     fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
@@ -33,6 +62,15 @@ fn fresh_receipt() -> Result<String> {
 }
 
 impl Desktop {
+    fn audit_snapshot(&mut self, outcome: &'static str) {
+        self.snapshot_event_sequence = self.snapshot_event_sequence.saturating_add(1);
+        if self.snapshot_events.len() == 64 {
+            self.snapshot_events.pop_front();
+        }
+        self.snapshot_events
+            .push_back((self.snapshot_event_sequence, outcome));
+    }
+
     /// The owning compositor registers the native OpenXR action seat.
     pub fn attach_trusted_controller_seat(&mut self) {
         self.trusted_controller_seat = !self.debug;
@@ -44,12 +82,13 @@ impl Desktop {
         request: &str,
         intent: TrustedSnapshotRequest,
     ) -> Result<()> {
+        ensure!(self.snapshot_access, "snapshot access disabled");
         ensure!(
             self.trusted_controller_seat && self.focused && !self.single_window_trial,
             "trusted controller seat is unavailable"
         );
         ensure!(
-            self.trusted_snapshot.is_none(),
+            self.trusted_snapshot.is_none() && self.synapse_prompt.is_none(),
             "a protected approval is already pending"
         );
         let key = self.focus.clone().context("no focused snapshot target")?;
@@ -59,14 +98,6 @@ impl Desktop {
         );
         let window = self.windows.get(&key).context("focused surface expired")?;
         self.contiguous_snapshot_window(window, &key)?;
-        let (eye, orientation) = self.horizon_head.context("binocular pose unavailable")?;
-        let angular_width = self
-            .cognitive_fov()
-            .context("display aperture unavailable")?;
-        ensure!(
-            angular_width >= 30.,
-            "display aperture cannot fit the protected panel"
-        );
         let operation_sha256 = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
@@ -77,7 +108,6 @@ impl Desktop {
                 &intent.surface_id,
             ))?)
         );
-        let logical = [520., 204.];
         let title: String = window.state["title"]
             .as_str()
             .or_else(|| window.state["app_id"].as_str())
@@ -87,6 +117,41 @@ impl Desktop {
             .filter(|ch| !ch.is_control())
             .take(48)
             .collect();
+        let panel = self.protected_panel("允许读取一张窗口快照？", &title, "")?;
+        peer.send(
+            &self.session,
+            "TrustedSnapshotPending",
+            request,
+            serde_json::to_value(TrustedSnapshotPending {
+                operation_sha256: operation_sha256.clone(),
+            })?,
+        )?;
+        self.audit_snapshot("requested");
+        self.cancel("protected confirmation opened");
+        self.peers.insert(PANEL_OWNER, panel);
+        self.trusted_snapshot = Some(Pending {
+            owner: peer.id,
+            target: key,
+            operation_sha256,
+            expires: Instant::now() + APPROVAL_TTL,
+            focus_epoch: self.focus_epoch,
+            pressed: None,
+            receipt: None,
+        });
+        self.changed();
+        Ok(())
+    }
+
+    fn protected_panel(&self, heading: &str, target: &str, destination: &str) -> Result<Peer> {
+        let (eye, orientation) = self.horizon_head.context("binocular pose unavailable")?;
+        let angular_width = self
+            .cognitive_fov()
+            .context("display aperture unavailable")?;
+        ensure!(
+            angular_width >= 30.,
+            "display aperture cannot fit the protected panel"
+        );
+        let logical = [520., 204.];
         let nodes = [
             Widget::horizon_panel(PANEL, logical, [0.52, 0.204], 0., -9., 1.),
             Widget::card(
@@ -98,14 +163,21 @@ impl Desktop {
             Widget::text(
                 "protected-title",
                 [24., 18., 472., 34.],
-                "允许读取一张窗口快照？",
+                heading,
                 "text.primary",
             )
             .parent(PANEL),
             Widget::text(
                 "protected-target",
-                [24., 60., 472., 36.],
-                &title,
+                [24., 54., 472., 32.],
+                target,
+                "text.primary",
+            )
+            .parent(PANEL),
+            Widget::text(
+                "protected-destination",
+                [24., 87., 472., 32.],
+                destination,
                 "text.primary",
             )
             .parent(PANEL),
@@ -145,27 +217,120 @@ impl Desktop {
             panel.nodes.insert(node.node_id.clone(), node);
         }
         Self::freeze_spawn_frames(&mut panel, (eye, orientation));
-        peer.send(
-            &self.session,
-            "TrustedSnapshotPending",
-            request,
-            serde_json::to_value(TrustedSnapshotPending {
-                operation_sha256: operation_sha256.clone(),
-            })?,
-        )?;
-        self.cancel("protected confirmation opened");
-        self.peers.insert(PANEL_OWNER, panel);
-        self.trusted_snapshot = Some(Pending {
-            owner: peer.id,
-            target: key,
-            operation_sha256,
-            expires: Instant::now() + APPROVAL_TTL,
-            focus_epoch: self.focus_epoch,
-            pressed: None,
-            receipt: None,
-        });
-        self.changed();
-        Ok(())
+        Ok(panel)
+    }
+
+    fn finish_synapse_gate(&mut self, approved: bool) {
+        if let Some(prompt) = self.synapse_prompt.take() {
+            self.close_gate_panel();
+            if let Some(channel) = &self.synapse_channel {
+                let _ = channel.send_nowait(
+                    &json!({"op":"decision","digest":prompt.digest,"approved":approved}),
+                );
+            }
+        }
+    }
+
+    pub(super) fn poll_synapse_gate(&mut self) {
+        if self.synapse_prompt.as_ref().is_some_and(|gate| {
+            !self.focused || self.focus_epoch != gate.focus_epoch || Instant::now() >= gate.expires
+        }) {
+            self.finish_synapse_gate(false);
+        }
+        let Some(channel) = &self.synapse_channel else {
+            return;
+        };
+        let packet = match channel.recv(0) {
+            Ok(Some(packet)) if packet.fds.is_empty() => packet,
+            Ok(None) => return,
+            _ => {
+                self.synapse_channel = None;
+                self.finish_synapse_gate(false);
+                return;
+            }
+        };
+        let msg = &packet.message;
+        let Some(digest) = msg["digest"]
+            .as_str()
+            .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+        else {
+            return;
+        };
+        if msg["op"] == "cancel" {
+            if self
+                .synapse_prompt
+                .as_ref()
+                .is_some_and(|p| p.digest == digest)
+            {
+                self.synapse_prompt = None;
+                self.close_gate_panel();
+            }
+            return;
+        }
+        let panel = (|| -> Result<Peer> {
+            ensure!(
+                msg["op"] == "prompt"
+                    && self.trusted_controller_seat
+                    && self.focused
+                    && !self.single_window_trial
+                    && self.trusted_snapshot.is_none()
+                    && self.synapse_prompt.is_none(),
+                "gate unavailable"
+            );
+            let heading = match msg["action"].as_str() {
+                Some("pair") => "配对此设备？",
+                Some("send_file") => "发送此文件？",
+                Some("microphone") => "允许一次麦克风透传？",
+                Some("clipboard") => "发送敏感剪贴板？",
+                _ => anyhow::bail!("unknown protected operation"),
+            };
+            let label = |key: &str| -> Result<&str> {
+                msg[key]
+                    .as_str()
+                    .filter(|s| {
+                        (1..=14).contains(&s.chars().count())
+                            && s.chars().all(|c| c.is_alphanumeric() || " ._-".contains(c))
+                    })
+                    .context("invalid gate label")
+            };
+            let fingerprint = |key: &str| -> Result<&str> {
+                msg[key]
+                    .as_str()
+                    .filter(|s| s.len() == 64 && s.bytes().all(|c| c.is_ascii_hexdigit()))
+                    .map(|s| &s[..12])
+                    .context("invalid fingerprint")
+            };
+            self.protected_panel(
+                heading,
+                &format!(
+                    "{} · {}",
+                    label("resource")?,
+                    fingerprint("resource_digest")?
+                ),
+                &format!(
+                    "→ {} · {}",
+                    label("destination")?,
+                    fingerprint("peer_digest")?
+                ),
+            )
+        })();
+        match panel {
+            Ok(panel) => {
+                self.cancel("protected confirmation opened");
+                self.peers.insert(PANEL_OWNER, panel);
+                self.synapse_prompt = Some(SynapsePrompt {
+                    digest: digest.into(),
+                    expires: Instant::now() + APPROVAL_TTL,
+                    focus_epoch: self.focus_epoch,
+                    pressed: None,
+                });
+                self.changed();
+            }
+            Err(_) => {
+                let _ =
+                    channel.send_nowait(&json!({"op":"decision","digest":digest,"approved":false}));
+            }
+        }
     }
 
     fn contiguous_snapshot_window(&self, window: &Window, key: &str) -> Result<()> {
@@ -208,8 +373,9 @@ impl Desktop {
         Ok(())
     }
 
-    fn cancel_trusted_snapshot(&mut self) -> Result<()> {
+    pub(super) fn cancel_trusted_snapshot(&mut self) -> Result<()> {
         if let Some(gate) = self.trusted_snapshot.take() {
+            self.audit_snapshot("cancelled");
             self.close_gate_panel();
             self.send_gate_event(
                 gate.owner,
@@ -227,11 +393,20 @@ impl Desktop {
             .is_some_and(|gate| gate.owner == owner)
         {
             self.trusted_snapshot = None;
+            self.audit_snapshot("disconnected");
             self.close_gate_panel();
         }
     }
 
     pub(super) fn cancel_trusted_press(&mut self, source: &str) {
+        if let Some(gate) = &mut self.synapse_prompt
+            && gate
+                .pressed
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == source)
+        {
+            gate.pressed = None;
+        }
         if let Some(gate) = &mut self.trusted_snapshot
             && gate
                 .pressed
@@ -249,39 +424,52 @@ impl Desktop {
         source: &str,
     ) -> Result<()> {
         self.expire_trusted_snapshot()?;
-        let Some(gate) = &mut self.trusted_snapshot else {
-            return Ok(());
-        };
-        if gate.receipt.is_some() {
+        if self.synapse_prompt.as_ref().is_some_and(|p| {
+            !self.focused || self.focus_epoch != p.focus_epoch || Instant::now() >= p.expires
+        }) {
+            self.finish_synapse_gate(false);
             return Ok(());
         }
+        let pressed = if let Some(gate) = &mut self.synapse_prompt {
+            &mut gate.pressed
+        } else if let Some(gate) = &mut self.trusted_snapshot {
+            if gate.receipt.is_some() {
+                return Ok(());
+            }
+            &mut gate.pressed
+        } else {
+            return Ok(());
+        };
         let button = match target {
             Some(APPROVE) => Some(true),
             Some(CANCEL) => Some(false),
             _ => None,
         };
-        if phase == "press" && gate.pressed.is_none() {
-            gate.pressed = button.map(|button| (source.into(), button));
+        if phase == "press" && pressed.is_none() {
+            *pressed = button.map(|button| (source.into(), button));
         }
-        if !gate
-            .pressed
-            .as_ref()
-            .is_some_and(|(owner, _)| owner == source)
-        {
+        if !pressed.as_ref().is_some_and(|(owner, _)| owner == source) {
             return Ok(());
         }
-        if phase == "drag" && gate.pressed.as_ref().map(|(_, button)| *button) != button {
-            gate.pressed = None;
+        if phase == "drag" && pressed.as_ref().map(|(_, button)| *button) != button {
+            *pressed = None;
         }
         if phase != "release" {
             return Ok(());
         }
-        let Some((_, pressed_button)) = gate.pressed.take() else {
+        let Some((_, pressed_button)) = pressed.take() else {
             return Ok(());
         };
         if button != Some(pressed_button) {
             return Ok(());
         }
+        if self.synapse_prompt.is_some() {
+            self.finish_synapse_gate(pressed_button);
+            return Ok(());
+        }
+        let Some(gate) = &mut self.trusted_snapshot else {
+            return Ok(());
+        };
         if !pressed_button {
             return self.cancel_trusted_snapshot();
         }
@@ -293,6 +481,7 @@ impl Desktop {
         gate.receipt = Some(receipt);
         gate.expires = Instant::now() + COLLECTION_TTL;
         let owner = gate.owner;
+        self.audit_snapshot("approved");
         self.close_gate_panel();
         self.send_gate_event(
             owner,
@@ -368,7 +557,11 @@ impl Desktop {
             frame: window.frame,
         })?;
         let packet = peer.envelope(&self.session, "TrustedSnapshotResult", request, payload);
-        peer.socket()?.send_fds_nowait(&packet, &[readonly.as_fd()])
+        peer.socket()?
+            .send_fds_nowait(&packet, &[readonly.as_fd()])?;
+        drop(pixels);
+        self.audit_snapshot("delivered");
+        Ok(())
     }
 }
 
@@ -515,6 +708,10 @@ mod tests {
         assert_eq!(expired.message["type"], "TrustedSnapshotCancelled");
         assert!(expired.fds.is_empty());
         assert!(!desktop.peers.contains_key(&PANEL_OWNER));
+        assert_eq!(
+            desktop.snapshot_events.iter().map(|(_, event)| *event).collect::<Vec<_>>(),
+            ["requested", "approved", "delivered", "requested", "cancelled"]
+        );
         drop(connection);
         drop(desktop);
         fs::remove_dir(dir).unwrap();
