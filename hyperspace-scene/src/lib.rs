@@ -20,6 +20,7 @@ pub enum Tile<'a> {
     Icon(&'static str),
 }
 pub struct ShellPanelNode<'a> {
+    pub depth: f32,
     pub node: &'a Node,
     pub rect: [f32; 4],
     pub radius: f32,

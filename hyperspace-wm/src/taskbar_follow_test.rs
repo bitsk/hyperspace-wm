@@ -1118,9 +1118,9 @@ fn direct_shell_panel_keeps_paint_and_hits_on_the_same_curved_island() {
             [15., 16., 75., 40.],
             "Action",
             "ui:test",
-            "button.secondary",
+            "button.primary",
         )
-        .parent("tray"),
+        .parent("ribbon"),
     );
     d.peers.insert(1, peer(&d, 1, scene));
     d.changed();
@@ -1132,7 +1132,19 @@ fn direct_shell_panel_keeps_paint_and_hits_on_the_same_curved_island() {
         .unwrap()
         .0;
     let paint = Arc::clone(&panels.iter().find(|p| p.id == id).unwrap().bgra);
-    assert!(paint.read().chunks_exact(4).any(|px| px[3] > 0));
+    // The background and action are siblings. The action ID sorts first,
+    // but its face must remain visible and receive the physical ray.
+    let panel = panels.iter().find(|p| p.id == id).unwrap();
+    let pixels = paint.read();
+    let sample = |x: usize| {
+        let at = ((panel.height as usize / 2) * panel.width as usize
+            + x * panel.width as usize / 340) * 4;
+        [pixels[at], pixels[at + 1], pixels[at + 2]]
+    };
+    let difference: u32 = sample(80).into_iter().zip(sample(120))
+        .map(|(a, b)| u32::from(a.abs_diff(b))).sum();
+    assert!(difference > 100, "button face covered by its background");
+    drop(pixels);
     assert!(!panels.iter().any(|p| p.id.starts_with("node:1:")));
 
     let geometry = d.panel_poses();

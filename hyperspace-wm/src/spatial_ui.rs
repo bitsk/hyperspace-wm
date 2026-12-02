@@ -802,7 +802,7 @@ impl Desktop {
             if !self.batches_shell_node(peer, node) {
                 continue;
             }
-            let (base, mut rect, _, _) = self.node_layout(peer, node).expect("visible node draw");
+            let (base, mut rect, depth, _) = self.node_layout(peer, node).expect("visible node draw");
             if node.style_id == "taskbar.running" {
                 rect = [rect[0] - 5., rect[1] - 4., rect[2] + 10., rect[3] + 8.];
             }
@@ -816,6 +816,7 @@ impl Desktop {
                 .or_insert_with(|| (base, Vec::new()))
                 .1
                 .push(ShellPanelNode {
+                    depth,
                     node,
                     rect,
                     radius: draw.radius,
@@ -827,6 +828,9 @@ impl Desktop {
         groups
             .into_iter()
             .map(|(group, (base, mut nodes))| {
+                // Preserve the source planes when flattening a panel. Equal-depth
+                // siblings keep their scene traversal order.
+                nodes.sort_by(|a, b| a.depth.total_cmp(&b.depth));
                 let [mut left, mut top, mut right, mut bottom] =
                     [0., 0., base.logical[0], base.logical[1]];
                 for n in &nodes {
@@ -1413,6 +1417,8 @@ impl Desktop {
                             let previous = &peer.nodes[prior];
                             self.batches_shell_node(peer, current) && self.batches_shell_node(peer, previous)
                                 && self.node_base(peer, current).1 == self.node_base(peer, previous).1
+                                && self.node_layout(peer, current).zip(self.node_layout(peer, previous))
+                                    .is_some_and(|(a, b)| a.2 >= b.2)
                         }
                         _ => false,
                     };
