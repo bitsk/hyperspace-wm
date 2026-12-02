@@ -76,6 +76,13 @@ impl Desktop {
         self.trusted_controller_seat = !self.debug;
     }
 
+    /// Loss of the physical seat invalidates pending approvals, including uncollected receipts.
+    pub fn detach_trusted_controller_seat(&mut self) -> Result<()> {
+        self.trusted_controller_seat = false;
+        self.finish_synapse_gate(false);
+        self.cancel_trusted_snapshot()
+    }
+
     pub(super) fn request_trusted_snapshot(
         &mut self,
         peer: &Peer,
