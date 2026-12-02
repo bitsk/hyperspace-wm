@@ -22,6 +22,15 @@ pub(super) struct WidgetSurface {
 }
 
 impl WidgetSurface {
+    pub(super) fn outline(&self) -> Value {
+        let kinds: Vec<_> = self.content.widgets.iter().map(|widget| {
+            // Use the protocol's tagged representation; omit text, bindings and values.
+            json!(widget)["kind"].clone()
+        }).collect();
+        json!({"surface_id":self.content.surface_id,"container":self.content.container,"size":self.content.size_preset,"widgets":kinds})
+    }
+
+
     fn size(&self) -> [f32; 2] {
         if self.content.container == WidgetContainer::RadialQuickRing {
             return [438., 360.];

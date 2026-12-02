@@ -1062,7 +1062,16 @@ impl Desktop {
                     "scene_revision": self.revision.to_string(),
                 }),
             )?,
-            "GetSnapshot" => p.send(&self.session, "Snapshot", request, self.snapshot())?,
+            "GetSnapshot" => {
+                let mut snapshot = self.snapshot();
+                if payload.get("widget_outline") == Some(&Value::Bool(true)) {
+                    ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
+                    snapshot["widget_outline"] = Value::Array(self.peers.values()
+                        .flat_map(|peer| peer.widget_surfaces.values())
+                        .map(cognitive_widgets::WidgetSurface::outline).collect());
+                }
+                p.send(&self.session, "Snapshot", request, snapshot)?;
+            }
             "GetLayout" => {
                 ensure!(self.debug, "missing_capability: debug disabled");
                 p.send(
