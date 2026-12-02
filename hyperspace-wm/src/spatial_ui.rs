@@ -1668,6 +1668,30 @@ impl Desktop {
         self.ray_action(origin, direction, phase, source, 272, false)
     }
 
+    /// Virtual ray gestures only dismiss the rehearsal panel. They never enter
+    /// the physical select path or touch a pending protected operation.
+    pub fn replay_ray(
+        &mut self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        phase: &str,
+        source: &str,
+    ) -> Result<()> {
+        ensure!(self.debug, "virtual input requires an isolated desktop");
+        if self.peers.contains_key(&super::trusted_gate::PANEL_OWNER) {
+            if phase == "release" {
+                let hit = self.nearest_ray_pick(sub(origin, self.ui_offset), direction);
+                if let Some(Target::Node(super::trusted_gate::PANEL_OWNER, id)) =
+                    hit.and_then(|h| h.target)
+                {
+                    self.rehearsal_hit(&id);
+                }
+            }
+            return Ok(());
+        }
+        self.ray(origin, direction, phase, source)
+    }
+
     /// Called by the compositor's action bindings, never from component IPC.
     pub fn ray_controller_select(
         &mut self,

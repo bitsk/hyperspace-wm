@@ -149,6 +149,43 @@ impl Desktop {
         Ok(())
     }
 
+    /// Display the real panel renderer in a virtual desktop without creating an
+    /// operation, a snapshot, a transferable receipt or a Synapse request.
+    pub fn rehearse_gate(&mut self) -> Result<()> {
+        ensure!(
+            self.debug
+                && !self.trusted_controller_seat
+                && self.trusted_snapshot.is_none()
+                && self.synapse_prompt.is_none(),
+            "rehearsal requires an isolated desktop"
+        );
+        let panel =
+            self.protected_panel("授权交互演练", "隔离回放 · 窗口快照", "本次演练不授予权限")?;
+        self.cancel("rehearsal opened");
+        self.peers.insert(PANEL_OWNER, panel);
+        self.changed();
+        Ok(())
+    }
+
+    pub(super) fn rehearsal_hit(&mut self, target: &str) -> bool {
+        if self.debug
+            && !self.trusted_controller_seat
+            && self.trusted_snapshot.is_none()
+            && self.synapse_prompt.is_none()
+            && matches!(target, APPROVE | CANCEL)
+        {
+            self.audit_snapshot(if target == APPROVE {
+                "rehearsal_selected"
+            } else {
+                "rehearsal_cancelled"
+            });
+            self.close_gate_panel();
+            true
+        } else {
+            false
+        }
+    }
+
     fn protected_panel(&self, heading: &str, target: &str, destination: &str) -> Result<Peer> {
         let (eye, orientation) = self.horizon_head.context("binocular pose unavailable")?;
         let angular_width = self
