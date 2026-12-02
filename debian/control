@@ -1,0 +1,28 @@
+Source: hyperspace-wm
+Section: rust
+Priority: optional
+Maintainer: openKylin XR SIG <xr@lists.openkylin.top>
+Build-Depends: debhelper-compat (= 13)
+Standards-Version: 4.7.0
+Rules-Requires-Root: no
+
+Package: librust-hyperspace-scene-dev
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}, librust-xr-component-ipc-dev
+Description: Rust source for HyperSpace scene and compositor interfaces
+ Installs the Cargo manifest and sources for offline Lumen SDK builds.
+
+Package: librust-xr-shell-raster-dev
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}, librust-hyperspace-scene-dev, librust-xr-component-ipc-dev, librust-xr-spatial-kit-dev
+Description: Rust source for Lumen scene text and vector rasterizer
+ Installs the Cargo manifest and sources for offline Lumen SDK builds.
+
+Package: librust-hyperspace-wm-dev
+Architecture: all
+Multi-Arch: foreign
+Depends: ${misc:Depends}, librust-xr-agent-avatar-dev, librust-hyperspace-scene-dev, librust-xr-component-ipc-dev, librust-xr-protocols-dev, librust-xr-spatial-kit-dev, librust-xr-shell-raster-dev
+Description: Rust source for HyperSpace spatial window manager
+ Installs the Cargo manifest and sources for offline Lumen SDK builds.

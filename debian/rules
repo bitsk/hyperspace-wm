@@ -1,0 +1,10 @@
+#!/usr/bin/make -f
+
+%:
+	dh $@ --buildsystem=none
+
+override_dh_install:
+	dh_install
+	sed -i -e 's@"../../xr-protocols/component-ipc"@"../xr-component-ipc-1.0.0"@' debian/librust-hyperspace-scene-dev/usr/share/cargo/registry/hyperspace-scene-1.0.0/Cargo.toml
+	sed -i -e 's@"../hyperspace-scene"@"../hyperspace-scene-1.0.0"@' -e 's@"../../xr-protocols/component-ipc"@"../xr-component-ipc-1.0.0"@' -e 's@"../../xr-spatial-kit"@"../xr-spatial-kit-0.2.6"@' debian/librust-xr-shell-raster-dev/usr/share/cargo/registry/xr-shell-raster-1.0.0/Cargo.toml
+	sed -i -e 's@"../../xr-agent-avatar"@"../xr-agent-avatar-1.0.0"@' -e 's@"../hyperspace-scene"@"../hyperspace-scene-1.0.0"@' -e 's@"../../xr-protocols/component-ipc"@"../xr-component-ipc-1.0.0"@' -e 's@"../../xr-protocols/protocols"@"../xr-protocols-1.0.0"@' -e 's@"../../xr-spatial-kit"@"../xr-spatial-kit-0.2.6"@' -e 's@"../xr-shell-raster"@"../xr-shell-raster-1.0.0"@' debian/librust-hyperspace-wm-dev/usr/share/cargo/registry/hyperspace-wm-1.0.0/Cargo.toml
