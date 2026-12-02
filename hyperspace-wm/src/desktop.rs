@@ -259,6 +259,7 @@ impl SpatialUndoStack {
 
 pub struct Desktop {
     trusted_snapshot: Option<trusted_gate::Pending>,
+    last_seat_notice: Option<Instant>,
     synapse_channel: Option<SeqPacket>,
     synapse_prompt: Option<trusted_gate::SynapsePrompt>,
     trusted_controller_seat: bool,
@@ -463,6 +464,7 @@ impl Desktop {
         );
         Ok(Self {
             trusted_snapshot: None,
+            last_seat_notice: None,
             synapse_channel: trusted_gate::inherited_synapse_channel()?,
             synapse_prompt: None,
             trusted_controller_seat: false,

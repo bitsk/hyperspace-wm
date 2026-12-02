@@ -91,7 +91,7 @@ impl Desktop {
     ) -> Result<()> {
         ensure!(self.snapshot_access, "snapshot access disabled");
         ensure!(
-            self.trusted_controller_seat && self.focused && !self.single_window_trial,
+            self.focused && !self.single_window_trial && !self.debug,
             "trusted controller seat is unavailable"
         );
         ensure!(
@@ -105,6 +105,36 @@ impl Desktop {
         );
         let window = self.windows.get(&key).context("focused surface expired")?;
         self.contiguous_snapshot_window(window, &key)?;
+        let title: String = window.state["title"]
+            .as_str()
+            .or_else(|| window.state["app_id"].as_str())
+            .filter(|title| !title.is_empty())
+            .unwrap_or("当前窗口")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(48)
+            .collect();
+        if !self.trusted_controller_seat {
+            // The caller still receives a rejection and no pending operation. Throttle
+            // this non-interactive notice independently of the calling agent/connection.
+            if self
+                .last_seat_notice
+                .is_none_or(|at| at.elapsed() >= Duration::from_secs(30))
+            {
+                let mut panel = self.protected_panel(
+                    "窗口快照未授权",
+                    &title,
+                    "未连接物理手柄。连接后可重新申请。",
+                )?;
+                panel.nodes.remove(APPROVE);
+                panel.nodes.remove(CANCEL);
+                self.peers.insert(PANEL_OWNER, panel);
+                self.last_seat_notice = Some(Instant::now());
+                self.audit_snapshot("physical_controller_unavailable");
+                self.changed();
+            }
+            anyhow::bail!("trusted controller seat is unavailable");
+        }
         let operation_sha256 = format!(
             "{:x}",
             Sha256::digest(serde_json::to_vec(&(
@@ -115,15 +145,6 @@ impl Desktop {
                 &intent.surface_id,
             ))?)
         );
-        let title: String = window.state["title"]
-            .as_str()
-            .or_else(|| window.state["app_id"].as_str())
-            .filter(|title| !title.is_empty())
-            .unwrap_or("当前窗口")
-            .chars()
-            .filter(|ch| !ch.is_control())
-            .take(48)
-            .collect();
         let panel = self.protected_panel("允许读取一张窗口快照？", &title, "")?;
         peer.send(
             &self.session,
@@ -406,6 +427,21 @@ impl Desktop {
     }
 
     pub(super) fn expire_trusted_snapshot(&mut self) -> Result<()> {
+        if let Some(at) = self.last_seat_notice {
+            // Only the blocked notice lacks the two decision controls. A later
+            // genuine request may already have replaced it.
+            if at.elapsed() >= Duration::from_secs(30) {
+                self.last_seat_notice = None;
+            }
+            if at.elapsed() >= Duration::from_secs(6)
+                && self
+                    .peers
+                    .get(&PANEL_OWNER)
+                    .is_some_and(|p| !p.nodes.contains_key(APPROVE))
+            {
+                self.close_gate_panel();
+            }
+        }
         if self.trusted_snapshot.as_ref().is_some_and(|gate| {
             !self.focused
                 || self.focus_epoch != gate.focus_epoch
@@ -672,6 +708,34 @@ mod tests {
                 )
                 .unwrap();
         };
+        desktop.detach_trusted_controller_seat().unwrap();
+        send(
+            "TrustedSnapshotRequest",
+            "offline",
+            json!({"surface_id":"surface-7.4"}),
+        );
+        desktop.tick().unwrap();
+        let blocked = connection.recv(0).unwrap().unwrap();
+        assert_eq!(blocked.message["type"], "Error");
+        assert!(blocked.fds.is_empty() && desktop.trusted_snapshot.is_none());
+        let notice = &desktop.peers[&PANEL_OWNER];
+        assert!(!notice.nodes.contains_key(APPROVE) && !notice.nodes.contains_key(CANCEL));
+        let started = desktop.last_seat_notice.unwrap();
+        send(
+            "TrustedSnapshotRequest",
+            "retry",
+            json!({"surface_id":"surface-7.4"}),
+        );
+        desktop.tick().unwrap();
+        assert_eq!(
+            connection.recv(0).unwrap().unwrap().message["type"],
+            "Error"
+        );
+        assert_eq!(desktop.last_seat_notice, Some(started));
+        desktop.last_seat_notice = Some(started - Duration::from_secs(7));
+        desktop.tick().unwrap();
+        assert!(!desktop.peers.contains_key(&PANEL_OWNER));
+        desktop.attach_trusted_controller_seat();
         send(
             "TrustedSnapshotRequest",
             "2",
@@ -753,8 +817,19 @@ mod tests {
         assert!(expired.fds.is_empty());
         assert!(!desktop.peers.contains_key(&PANEL_OWNER));
         assert_eq!(
-            desktop.snapshot_events.iter().map(|(_, event)| *event).collect::<Vec<_>>(),
-            ["requested", "approved", "delivered", "requested", "cancelled"]
+            desktop
+                .snapshot_events
+                .iter()
+                .map(|(_, event)| *event)
+                .collect::<Vec<_>>(),
+            [
+                "physical_controller_unavailable",
+                "requested",
+                "approved",
+                "delivered",
+                "requested",
+                "cancelled"
+            ]
         );
         drop(connection);
         drop(desktop);
