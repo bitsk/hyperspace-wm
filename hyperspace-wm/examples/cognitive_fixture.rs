@@ -1,0 +1,122 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+//! Private stdin controls the simulated seat. The agent only receives the WM socket.
+use anyhow::{Context, Result, ensure};
+use hyperspace_wm::desktop::Desktop;
+use serde_json::json;
+use std::{
+    io::{self, BufRead},
+    path::PathBuf,
+    sync::mpsc,
+    thread,
+    time::Duration,
+};
+use xr_component_ipc::{AetherPreset, AetherTheme};
+
+fn main() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let socket = PathBuf::from(args.next().context("expected private desktop socket")?);
+    ensure!(!socket.exists(), "socket already exists");
+    let mut wm = Desktop::new(&socket, false)?;
+    let eye = [0., 1.6, 0.];
+    let orientation = [0., 0., 0., 1.];
+    let mut fov = 50.0_f32;
+    wm.configure_aether(
+        AetherTheme::Official {
+            id: AetherPreset::Qingkong,
+        },
+        &AetherPreset::ALL,
+        true,
+    )?;
+    wm.attach_trusted_controller_seat();
+    wm.set_xr_focus(true);
+    wm.set_ui_anchor(Some([0.; 3]));
+    wm.observe_horizon_head(eye, orientation);
+    if args.next().is_none() {
+        wm.observe_view_bounds([-fov, fov])?;
+    }
+    let (tx, rx) = mpsc::channel();
+    thread::spawn(move || {
+        for line in io::stdin().lock().lines() {
+            if tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    println!("ready");
+    loop {
+        wm.tick()?;
+        wm.observe_horizon_head(eye, orientation);
+        wm.animate(0.005);
+        wm.panels(xr_shell_raster::rasterize, false)?;
+        match rx.try_recv() {
+            Ok(line) => {
+                let line = line?;
+                match line.as_str() {
+                    "state" => {
+                        let snapshot = wm.snapshot();
+                        let eyes = [-0.032, 0.032].map(|x| xr_agent_avatar::Eye {
+                            position: [x, 1.6, 0.],
+                            orientation,
+                            fov: [-fov, fov, fov, -fov].map(f32::to_radians),
+                        });
+                        let companion =
+                            wm.agent_companion(eyes).0.map(|p| format!("{:?}", p.model));
+                        let windows: Vec<_> = snapshot["windows"]
+                            .as_array()
+                            .context("no window list")?
+                            .iter()
+                            .map(|w| {
+                                json!([
+                                    w["surface_id"],
+                                    w["position_m"],
+                                    w["size_m"],
+                                    w["last_frame_id"]
+                                ])
+                            })
+                            .collect();
+                        println!(
+                            "{}",
+                            json!({"theme":wm.aether_theme().map(AetherTheme::id),"windows":windows,"stats":snapshot["stats"],"companion":companion,
+                            "peers":snapshot["components"].as_array().context("no peer list")?.len(),
+                            "fds":std::fs::read_dir("/proc/self/fd")?.count()})
+                        );
+                    }
+                    "wide" | "narrow" => {
+                        fov = if line == "wide" { 50. } else { 20. };
+                        wm.observe_view_bounds([-fov, fov])?;
+                        println!("ok");
+                    }
+                    "quit" => break,
+                    _ => {
+                        let (phase, suffix) =
+                            line.split_once(' ').context("expected fixture command")?;
+                        ensure!(matches!(phase, "aim" | "click"), "invalid fixture action");
+                        let panel = wm
+                            .panel_poses()
+                            .into_iter()
+                            .find(|p| p.id.ends_with(suffix))
+                            .context("fixture panel unavailable")?;
+                        let direction = hyperspace_scene::spatial::sub(panel.frame.position, eye);
+                        let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
+                        let direction = direction.map(|v| v / length);
+                        wm.ray(eye, direction, "hover", "controller_ray:right")?;
+                        if phase == "click" {
+                            for edge in ["press", "release"] {
+                                wm.ray_controller_select(
+                                    eye,
+                                    direction,
+                                    edge,
+                                    "controller_ray:right",
+                                )?;
+                            }
+                        }
+                        println!("ok");
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => break,
+            Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(4)),
+        }
+    }
+    Ok(())
+}

@@ -282,6 +282,7 @@ pub struct Desktop {
     aether_generated: bool,
     semantic_subscribers: BTreeSet<u64>,
     semantic_rays: BTreeMap<SemanticPointer, SemanticRay>,
+    last_aim: [Option<([f32; 3], [f32; 3])>; 3],
     semantic_sent: Option<(Instant, SemanticScene)>,
     semantic_dirty: bool,
     view_bounds: Option<[f32; 2]>,
@@ -478,6 +479,7 @@ impl Desktop {
             aether_generated: false,
             semantic_subscribers: BTreeSet::new(),
             semantic_rays: BTreeMap::new(),
+            last_aim: [None; 3],
             semantic_sent: None,
             semantic_dirty: false,
             view_bounds: None,
@@ -973,6 +975,7 @@ impl Desktop {
             "SubscribeSemanticScene" => {
                 ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
                 ensure!(payload == &json!({}), "subscription takes no parameters");
+                self.refresh_initial_aim();
                 let scene = self.semantic_scene();
                 p.send(&self.session, "SemanticScene", request, json!(&scene))?;
                 if self.semantic_subscribers.is_empty() {
@@ -2366,11 +2369,12 @@ impl Desktop {
         self.dirty |= !self.hovers.is_empty() || !self.companion_hovers.is_empty();
         self.hovers.clear();
         self.companion_hovers.clear();
+        self.last_aim = [None; 3];
         self.semantic_dirty |= !self.semantic_rays.is_empty();
         self.semantic_rays.clear();
     }
     fn cancel_source(&mut self, source: &str, reason: &str) {
-        self.semantic_ray(source, None);
+        self.remember_aim(source, None);
         self.application_feedback.remove(source);
         if self
             .surface_feedback_source

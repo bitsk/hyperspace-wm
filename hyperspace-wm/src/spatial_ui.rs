@@ -1390,7 +1390,33 @@ impl Desktop {
         pick
     }
 
+    pub(super) fn remember_aim(&mut self, source: &str, aim: Option<([f32; 3], [f32; 3])>) {
+        let index = match source {
+            "controller_ray:left" => 0,
+            "controller_ray:right" => 1,
+            "eye_gaze" => 2,
+            _ => return,
+        };
+        self.last_aim[index] = aim;
+        if aim.is_none() {
+            self.semantic_ray(source, None);
+        }
+    }
+
+    pub(super) fn refresh_initial_aim(&mut self) {
+        let sources = ["controller_ray:left", "controller_ray:right", "eye_gaze"];
+        for (source, aim) in sources.into_iter().zip(self.last_aim) {
+            let hit = aim.and_then(|(eye, direction)| {
+                self.nearest_ray_pick(sub(eye, self.ui_offset), direction)
+            });
+            self.semantic_ray(source, hit.as_ref().and_then(|pick| {
+                pick.target.as_ref().map(|target| (target, pick.xy, pick.distance))
+            }));
+        }
+    }
+
     pub fn observe_gaze(&mut self, gaze: Option<([f32; 3], [f32; 3])>) {
+        self.remember_aim("eye_gaze", gaze);
         self.observe_cognitive_gaze(gaze);
         if !self.semantic_subscribers.is_empty() {
             let pick = gaze.and_then(|(origin, direction)| {
@@ -1728,6 +1754,9 @@ impl Desktop {
             return Ok(());
         }
         if phase == "hover" || phase == "press" {
+            self.remember_aim(source, Some((origin, direction)));
+        }
+        if (phase == "hover" || phase == "press") && !self.semantic_subscribers.is_empty() {
             self.semantic_ray(
                 source,
                 pick.as_ref()

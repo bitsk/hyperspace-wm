@@ -125,6 +125,7 @@ impl Desktop {
         let focused_target = self.focus.as_ref().map(|key| {
             let window = window_summary(key, &self.windows[key]);
             SemanticFocus {
+                fullscreen: self.windows[key].state["fullscreen"] == true,
                 surface_id: window.surface_id,
                 app_id: window.app_id,
                 title: window.title,
@@ -238,9 +239,6 @@ impl Desktop {
     }
 
     pub(super) fn semantic_ray(&mut self, source: &str, hit: Option<(&Target, [f32; 2], f32)>) {
-        if self.semantic_subscribers.is_empty() {
-            return;
-        }
         let Some(pointer_id) = pointer(source) else {
             return;
         };
