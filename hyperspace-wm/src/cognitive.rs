@@ -2,6 +2,7 @@
 use super::*;
 use crate::motion::WindowMotion;
 use hyperspace_scene::spatial::horizon_spawn;
+use sha2::{Digest, Sha256};
 use xr_component_ipc::{
     SemanticFocus, SemanticTargetKind, SemanticWindow, contrast::generated_scheme,
 };
@@ -16,6 +17,12 @@ struct LayoutUpdate {
 
 pub(super) fn surface_id(key: &str) -> String {
     format!("surface-{}", key.replace(':', "."))
+}
+
+// Scene node names can contain separators, Unicode, or more than 96 bytes.
+fn semantic_widget_id(owner: u64, node: &str) -> String {
+    let digest = Sha256::digest(node.as_bytes());
+    format!("widget-{owner}.{digest:x}")
 }
 
 fn window_summary(key: &str, window: &Window) -> SemanticWindow {
@@ -246,7 +253,7 @@ impl Desktop {
             let (target_kind, id) = if let Some(key) = self.target_surface(target) {
                 (SemanticTargetKind::Surface, surface_id(&key))
             } else if let Target::Node(owner, node) = target {
-                (SemanticTargetKind::Widget, format!("widget-{owner}.{node}"))
+                (SemanticTargetKind::Widget, semantic_widget_id(*owner, node))
             } else {
                 return None;
             };
@@ -392,5 +399,20 @@ impl Desktop {
             self.publish_aether_theme(new);
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod semantic_ids {
+    use super::*;
+
+    #[test]
+    fn widget_ray_ids_fit_the_bridge_contract_and_preserve_identity() {
+        let node = "controls:长标题/".repeat(20);
+        let id = semantic_widget_id(u64::MAX, &node);
+        assert!(xr_component_ipc::WidgetId::try_from(id.clone()).is_ok());
+        assert_eq!(id, semantic_widget_id(u64::MAX, &node));
+        assert_ne!(id, semantic_widget_id(1, &node));
+        assert_ne!(semantic_widget_id(1, "a:b"), semantic_widget_id(1, "a.b"));
     }
 }
