@@ -535,12 +535,35 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
                 );
             }
         }
+        "Slider" if node.style_id == "agent.slider" => {
+            let track = [x + 10., y + h - 10., (w - 20.).max(0.), 3.];
+            let fraction = ((node.value - node.min) / (node.max - node.min)).clamp(0., 1.);
+            canvas.text_token(
+                [x + 10., y, w - 20., h - 12.],
+                &node.text,
+                primary,
+                theme,
+                "agent.text",
+                false,
+            );
+            if let Some(rect) = sk::Rect::from_xywh(track[0], track[1], track[2], track[3]) {
+                let mut paint = sk::Paint::default();
+                paint.set_color(sk::Color::from_rgba8(155, 174, 198, 255));
+                canvas.pixels.fill_rect(rect, &paint, canvas.scale, None);
+                if let Some(fill) =
+                    sk::Rect::from_xywh(track[0], track[1], track[2] * fraction, track[3])
+                {
+                    paint.set_color(sk::Color::from_rgba8(35, 48, 71, 255));
+                    canvas.pixels.fill_rect(fill, &paint, canvas.scale, None);
+                }
+            }
+        }
         "Slider" => {
             canvas.vector([x+7., y+(h-22.)/2.,22.,22.],[22,22],r#"<path d="M2 7h4l6-4v16l-6-4H2Z" fill="white"/><path d="M14.64 8a4 4 0 0 1 0 6M16.62 5.74a7 7 0 0 1 0 10.52" stroke="white" stroke-width="1.7" fill="none"/>"#)?;
         }
         "Text" => {
             let token = match node.style_id.as_str() {
-                s if s.starts_with("taskbar.") => s,
+                s if s.starts_with("taskbar.") || s == "agent.text" => s,
                 _ if node.node_id.contains("title") => "title",
                 _ => "body",
             };
@@ -556,6 +579,16 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
                 token,
                 false,
             );
+        }
+        "Icon" if node.style_id == "agent.cover" => {
+            let preset = xr_component_ipc::AetherPreset::ALL
+                .into_iter()
+                .find(|preset| preset.id() == node.icon_id)
+                .context("unregistered Aether cover")?;
+            let data = std::fs::read(preset.cover_path()).context("read installed Aether cover")?;
+            let image =
+                sk::Pixmap::decode_png(&data).context("decode installed Aether cover PNG")?;
+            canvas.image(rect, image.as_ref());
         }
         "Icon" => {
             if !canvas.icon(rect, &node.icon_id)? {

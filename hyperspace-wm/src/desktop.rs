@@ -86,14 +86,14 @@ impl UsedSnapshotIds {
 }
 
 struct Peer {
-    socket: SeqPacket,
+    socket: Option<SeqPacket>,
     id: u64,
     generation: String,
     endpoint: String,
     role: Option<Role>,
     capabilities: Vec<String>,
     revision: u64,
-    passive_orbit_surface: Option<String>,
+    widget_surfaces: BTreeMap<xr_component_ipc::WidgetId, cognitive_widgets::WidgetSurface>,
     nodes: BTreeMap<String, Node>,
     spawn_frames: BTreeMap<String, hyperspace_scene::spatial::Frame>,
     root: Root,
@@ -104,13 +104,21 @@ fn accepts_event(capabilities: &[String], kind: &str) -> bool {
     required == "core.v1" || capabilities.iter().any(|cap| cap == required)
 }
 impl Peer {
+    fn socket(&self) -> Result<&SeqPacket> {
+        self.socket
+            .as_ref()
+            .context("protected panel has no public component socket")
+    }
     // Replies retain their request ID, including handshake and capability errors.
+    fn envelope(&self, session: &str, kind: &str, request: &str, payload: Value) -> Value {
+        json!({"type":kind,"request_id":request,"session_generation":session,"component_id":self.id.to_string(),"component_generation":self.generation,"payload":payload})
+    }
     fn send(&self, session: &str, kind: &str, request: &str, payload: Value) -> Result<()> {
-        let packet = json!({"type":kind,"request_id":request,"session_generation":session,"component_id":self.id.to_string(),"component_generation":self.generation,"payload":payload});
+        let packet = self.envelope(session, kind, request, payload);
         if self.role == Some(Role::CognitiveAgent) || kind == "AetherThemeChanged" {
-            self.socket.send_nowait(&packet)
+            self.socket()?.send_nowait(&packet)
         } else {
-            self.socket.send(&packet, &[])
+            self.socket()?.send(&packet, &[])
         }
     }
     fn send_event(&self, session: &str, kind: &str, payload: Value) -> Result<bool> {
@@ -250,6 +258,8 @@ impl SpatialUndoStack {
 }
 
 pub struct Desktop {
+    trusted_snapshot: Option<trusted_gate::Pending>,
+    trusted_controller_seat: bool,
     dmabuf_feedback: Option<DmabufFeedback>,
     dmabuf_imports: Vec<(String, DmabufImage)>,
     dmabuf_updates: Vec<(String, Option<DmabufFrame>)>,
@@ -316,6 +326,9 @@ pub struct Desktop {
     ui_offset: [f32; 3],
     ui_anchor_ready: bool,
     horizon_head: Option<([f32; 3], [f32; 4])>,
+    cognitive_wrists: [Option<[f32; 3]>; 2],
+    cognitive_avatar: Option<xr_agent_avatar::Presentation>,
+    cognitive_gaze: Option<[f32; 3]>,
     lifts: BTreeMap<(u64, String), f32>,
     expanded_orb: Option<String>,
     companion_hovers: BTreeMap<String, String>,
@@ -441,6 +454,8 @@ impl Desktop {
             path.display()
         );
         Ok(Self {
+            trusted_snapshot: None,
+            trusted_controller_seat: false,
             dmabuf_feedback: None,
             dmabuf_imports: Vec::new(),
             dmabuf_updates: Vec::new(),
@@ -507,6 +522,9 @@ impl Desktop {
             ui_offset: [0.; 3],
             ui_anchor_ready: true,
             horizon_head: None,
+            cognitive_wrists: [None; 2],
+            cognitive_avatar: None,
+            cognitive_gaze: None,
             lifts: BTreeMap::new(),
             expanded_orb: None,
             companion_hovers: BTreeMap::new(),
@@ -605,7 +623,11 @@ impl Desktop {
                     .push((*id, kind.into(), payload.clone()));
             }
         }
-        for p in self.peers.values().filter(|p| p.role.is_some()) {
+        for p in self
+            .peers
+            .values()
+            .filter(|p| p.role.is_some() && p.socket.is_some())
+        {
             let _ = p.send_event(&self.session, kind, payload.clone());
         }
     }
@@ -634,20 +656,21 @@ impl Desktop {
         Ok(())
     }
     pub fn tick(&mut self) -> Result<()> {
+        self.expire_trusted_snapshot()?;
         while let Some(socket) = self.listener.accept()? {
             let id = self.next_peer;
             self.next_peer += 1;
             self.peers.insert(
                 id,
                 Peer {
-                    socket,
+                    socket: Some(socket),
                     id,
                     generation: id.to_string(),
                     endpoint: String::new(),
                     role: None,
                     capabilities: Vec::new(),
                     revision: 0,
-                    passive_orbit_surface: None,
+                    widget_surfaces: BTreeMap::new(),
                     nodes: BTreeMap::new(),
                     spawn_frames: BTreeMap::new(),
                     root: Root::default(),
@@ -659,12 +682,16 @@ impl Desktop {
 
         let ids: Vec<_> = self.peers.keys().copied().collect();
         for id in ids {
+            if id == trusted_gate::PANEL_OWNER {
+                continue;
+            }
             let Some(mut peer) = self.peers.remove(&id) else {
                 continue;
             };
+            self.refresh_cognitive_surfaces(&mut peer, Instant::now());
             let mut live = true;
             for _ in 0..32 {
-                match peer.socket.recv(0) {
+                match peer.socket()?.recv(0) {
                     Ok(Some(packet)) => {
                         let request = packet.message["request_id"]
                             .as_str()
@@ -738,6 +765,7 @@ impl Desktop {
         Ok(())
     }
     fn disconnect(&mut self, p: &Peer) -> Result<()> {
+        self.cancel_trusted_snapshot_if_owned(p.id);
         self.count("disconnects");
         if self
             .agent_presence
@@ -824,6 +852,7 @@ impl Desktop {
                 .and_then(Role::parse)
                 .context("wrong_role")?;
             let endpoint = payload["endpoint"].as_str().context("missing endpoint")?;
+            ensure!(endpoint != Role::ProtectedPanelShell.name(), "wrong_role");
             ensure!(
                 !endpoint.is_empty() && endpoint.len() <= 128,
                 "invalid endpoint"
@@ -904,14 +933,32 @@ impl Desktop {
             "missing_capability: {capability}"
         );
         match kind {
-            "CognitiveOrbitCard" | "CognitiveOrbitDelta" => {
+            "TrustedSnapshotRequest" => {
                 ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
-                if kind == "CognitiveOrbitCard" {
-                    self.upsert_passive_orbit(p, serde_json::from_value(payload.clone())?)?;
+                self.request_trusted_snapshot(
+                    p,
+                    request,
+                    serde_json::from_value(payload.clone())?,
+                )?;
+            }
+            "TrustedSnapshotCollect" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                self.collect_trusted_snapshot(
+                    p,
+                    request,
+                    serde_json::from_value(payload.clone())?,
+                )?;
+            }
+            "CognitiveWidgetSurface" | "CognitiveWidgetDelta" | "CognitiveGhost" => {
+                ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
+                if kind == "CognitiveWidgetSurface" {
+                    self.upsert_cognitive_surface(p, serde_json::from_value(payload.clone())?)?;
+                } else if kind == "CognitiveWidgetDelta" {
+                    self.patch_cognitive_surface(p, serde_json::from_value(payload.clone())?)?;
                 } else {
-                    self.patch_passive_orbit(p, serde_json::from_value(payload.clone())?)?;
+                    self.show_cognitive_ghost(p, serde_json::from_value(payload.clone())?)?;
                 }
-                p.send(&self.session, "CognitiveOrbitApplied", request, json!({}))?;
+                p.send(&self.session, "CognitiveWidgetApplied", request, json!({}))?;
             }
             "GetCognitiveView" => {
                 ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
@@ -937,7 +984,11 @@ impl Desktop {
             "CognitiveTransaction" => {
                 ensure!(p.role == Some(Role::CognitiveAgent), "wrong_role");
                 let transaction: CognitiveTransaction = serde_json::from_value(payload.clone())?;
+                let placed_windows = !transaction.placements.is_empty();
                 self.apply_cognitive_transaction(transaction)?;
+                if placed_windows {
+                    self.clear_cognitive_ghosts(p);
+                }
                 p.send(&self.session, "CognitiveApplied", request, json!({}))?;
             }
             "SpatialUndo" => {
@@ -2247,6 +2298,7 @@ impl Desktop {
         self.captures.contains_key(source)
     }
     pub fn cancel_pointer(&mut self, source: &str, reason: &str) {
+        self.cancel_trusted_press(source);
         self.cancel_source(source, reason);
         self.last_clicks.remove(source);
         self.dirty |= self.hovers.remove(source).is_some();
@@ -2436,6 +2488,9 @@ impl Desktop {
         local: [f32; 2],
         source: &str,
     ) -> Result<()> {
+        if self.peers.get(&id).is_some_and(|p| p.role == Some(Role::CognitiveAgent)) {
+            return self.emit_cognitive_action(id, node, phase, local, source);
+        }
         let p = self.peers.get(&id).context("component gone")?;
         let n = p.nodes.get(node).context("target gone")?;
         self.event += 1;
@@ -2791,7 +2846,9 @@ impl Desktop {
         self.leave_orbit();
         self.horizon_head = None;
         for peer in self.peers.values_mut() {
-            peer.spawn_frames.clear();
+            peer.spawn_frames.retain(|id, _| {
+                peer.nodes[id].spatial_policy == cognitive_widgets::POLICY
+            });
         }
         self.dirty = true;
     }
@@ -2966,9 +3023,19 @@ impl Drop for Desktop {
         // before it receives SessionEnding. Drain those packets until clients
         // close, with one bounded deadline shared by all peers.
         let deadline = Instant::now() + Duration::from_millis(500);
-        let mut pending: BTreeSet<_> = self.peers.keys().copied().collect();
+        let mut pending: BTreeSet<_> = self
+            .peers
+            .values()
+            .filter(|p| p.socket.is_some())
+            .map(|p| p.id)
+            .collect();
         while !pending.is_empty() && Instant::now() < deadline {
-            pending.retain(|id| self.peers[id].socket.recv(2).is_ok());
+            pending.retain(|id| {
+                self.peers[id]
+                    .socket()
+                    .and_then(|socket| socket.recv(2))
+                    .is_ok()
+            });
         }
         println!("XR_DESKTOP_ENDING_PENDING={}", pending.len());
         if fs::metadata(&self.path).is_ok_and(|m| m.ino() == self.inode) {
@@ -2980,8 +3047,12 @@ impl Drop for Desktop {
 
 #[path = "cognitive.rs"]
 mod cognitive;
+#[path = "cognitive_widgets.rs"]
+mod cognitive_widgets;
 #[path = "orbit.rs"]
 mod orbit;
+#[path = "trusted_gate.rs"]
+mod trusted_gate;
 
 #[path = "spatial_ui.rs"]
 pub(crate) mod spatial_ui;

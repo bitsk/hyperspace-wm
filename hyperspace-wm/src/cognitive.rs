@@ -1,15 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 use super::*;
 use crate::motion::WindowMotion;
-use hyperspace_scene::spatial::{dot, horizon_spawn, sub};
+use hyperspace_scene::spatial::horizon_spawn;
 use xr_component_ipc::{
-    CognitiveOrbitCard, CognitiveOrbitDelta, SemanticFocus, SemanticTargetKind, SemanticWindow,
-    contrast::generated_scheme,
+    SemanticFocus, SemanticTargetKind, SemanticWindow, contrast::generated_scheme,
 };
-use xr_spatial_kit::Widget;
 
 const SEMANTIC_INTERVAL: Duration = Duration::from_millis(200);
-const ORBIT_ROOT: &str = "agent-orbit-card";
 
 struct LayoutUpdate {
     key: String,
@@ -17,7 +14,7 @@ struct LayoutUpdate {
     size: [f32; 2],
 }
 
-fn surface_id(key: &str) -> String {
+pub(super) fn surface_id(key: &str) -> String {
     format!("surface-{}", key.replace(':', "."))
 }
 
@@ -45,145 +42,6 @@ fn pointer(source: &str) -> Option<SemanticPointer> {
 }
 
 impl Desktop {
-    pub(super) fn upsert_passive_orbit(
-        &mut self,
-        peer: &mut Peer,
-        card: CognitiveOrbitCard,
-    ) -> Result<()> {
-        ensure!(
-            peer.passive_orbit_surface.is_none()
-                && !self
-                    .peers
-                    .values()
-                    .any(|p| p.passive_orbit_surface.is_some()),
-            "an OrbitCard already owns the passive companion slot"
-        );
-        ensure!(
-            card.surface_id
-                .starts_with(|c: char| c.is_ascii_alphanumeric())
-                && card.surface_id.len() <= 96
-                && card
-                    .surface_id
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)),
-            "invalid OrbitCard surface id"
-        );
-        let rows = if card.compact { 1 } else { 4 };
-        ensure!(
-            !card.lines.is_empty()
-                && card.lines.len() <= rows
-                && card.lines.iter().all(|line| valid_status_text(line)),
-            "OrbitCard lines exceed preset capacity or bounds"
-        );
-        let (eye, orientation) = self
-            .horizon_head
-            .context("valid binocular head pose required for OrbitCard")?;
-        let half_fov = self.cognitive_fov().context("display FOV unavailable")? * 0.5;
-        let distance = 1.5;
-        let compact = card.compact || half_fov < 25.;
-        ensure!(
-            !compact || card.lines.len() == 1,
-            "narrow viewing aperture requires one OrbitCard line"
-        );
-        let logical: [f32; 2] = if compact { [240., 56.] } else { [300., 168.] };
-        let size = logical.map(|px| px / 1_000.);
-        let half_width = (size[0] * 0.5 / distance).atan().to_degrees();
-        let half_height = (size[1] * 0.5 / distance).atan().to_degrees();
-        let yaw_edge = (half_fov - half_width - 1.).min(35.);
-        ensure!(
-            yaw_edge >= half_width + 3.,
-            "display aperture has no passive companion slot"
-        );
-        let forward = sub(horizon_spawn(eye, orientation, 0., 0., 1.), eye);
-        let right = [-forward[2], 0., forward[0]];
-        let occupied = self
-            .windows
-            .values()
-            .filter(|w| self.visible_window(w))
-            .map(|w| {
-                let v = sub(w.position, eye);
-                let x = dot(v, right);
-                let z = dot(v, forward);
-                let yaw = (-x).atan2(z).to_degrees();
-                let pitch = v[1].atan2(x.hypot(z)).to_degrees();
-                let radius = w.size[0].hypot(w.size[1]) * 0.5;
-                let angle = (radius / dot(v, v).sqrt()).min(1.).asin().to_degrees();
-                (yaw, pitch, angle)
-            })
-            .collect::<Vec<_>>();
-        let (yaw, pitch) = [-yaw_edge, yaw_edge]
-            .into_iter()
-            .flat_map(|yaw| [6., -23.].into_iter().map(move |pitch| (yaw, pitch)))
-            .find(|&(yaw, pitch)| {
-                occupied.iter().all(|&(x, y, angle)| {
-                    (yaw - x).abs() >= angle + half_width + 3.
-                        || (pitch - y).abs() >= angle + half_height + 3.
-                })
-            })
-            .context("no unobstructed passive companion slot")?;
-
-        let root = Widget::horizon_panel(ORBIT_ROOT, logical, size, yaw, pitch, distance);
-        let background = Widget::card(
-            "agent-orbit-background",
-            [0., 0., logical[0], logical[1]],
-            "panel.background",
-        )
-        .parent(ORBIT_ROOT);
-        let mut nodes = [root, background]
-            .into_iter()
-            .map(|widget| serde_json::from_value::<Node>(widget.upsert()))
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        for (index, line) in card.lines.iter().enumerate() {
-            let rect = [14., 11. + 37. * index as f32, logical[0] - 28., 34.];
-            let widget =
-                Widget::text(&orbit_line(index), rect, line, "text.primary").parent(ORBIT_ROOT);
-            nodes.push(serde_json::from_value(widget.upsert())?);
-        }
-        peer.nodes = nodes
-            .into_iter()
-            .map(|node| (node.node_id.clone(), node))
-            .collect();
-        Self::freeze_spawn_frames(peer, (eye, orientation));
-        peer.passive_orbit_surface = Some(card.surface_id);
-        self.changed();
-        Ok(())
-    }
-
-    pub(super) fn patch_passive_orbit(
-        &mut self,
-        peer: &mut Peer,
-        delta: CognitiveOrbitDelta,
-    ) -> Result<()> {
-        ensure!(
-            peer.passive_orbit_surface.as_ref() == Some(&delta.surface_id),
-            "OrbitCard is not owned by this connection"
-        );
-        ensure!(
-            !delta.updates.is_empty() && delta.updates.len() <= 4,
-            "invalid OrbitCard update count"
-        );
-        let mut changes = BTreeMap::new();
-        for (index, text) in delta.updates {
-            let key = orbit_line(index);
-            ensure!(
-                peer.nodes.contains_key(&key) && valid_status_text(&text),
-                "invalid OrbitCard line update"
-            );
-            ensure!(
-                changes.insert(key, text).is_none(),
-                "duplicate OrbitCard line update"
-            );
-        }
-        for (key, text) in changes {
-            let node = peer.nodes.get_mut(&key).expect("known OrbitCard line");
-            if node.text != text {
-                node.text = text;
-                self.changed();
-            }
-        }
-        Ok(())
-    }
-
     pub fn aether_theme(&self) -> Option<&AetherTheme> {
         self.aether_theme.as_ref()
     }
@@ -537,12 +395,4 @@ impl Desktop {
         }
         Ok(())
     }
-}
-
-fn orbit_line(index: usize) -> String {
-    format!("agent-orbit-line-{index}")
-}
-
-fn valid_status_text(text: &str) -> bool {
-    text.len() <= 256 && !text.chars().any(char::is_control)
 }

@@ -175,7 +175,7 @@ impl Desktop {
     }
     fn panel_frame(&self, p: &Peer, n: &Node) -> Frame {
         let frame = Frame::new(n.position_m, n.size_m, n.logical_size, n.rotation_degrees);
-        if n.spatial_policy == "head_horizon_spawn" {
+        if ["head_horizon_spawn", cognitive_widgets::POLICY].contains(&n.spatial_policy.as_str()) {
             p.spawn_frames.get(&n.node_id).copied().unwrap_or(frame)
         } else if n.spatial_policy == "dock_lazy_follow" {
             self.taskbar_follow.frame(frame)
@@ -252,7 +252,10 @@ impl Desktop {
         self.direct_shell_panels
             && peer.role == Some(Role::ShellChrome)
             && matches!(peer.endpoint.as_str(), "dock" | "system_ui")
-            && matches!(node.kind.as_str(), "Card" | "Button" | "Text" | "Icon" | "Slider")
+            && matches!(
+                node.kind.as_str(),
+                "Card" | "Button" | "Text" | "Icon" | "Slider"
+            )
     }
 
     fn node_layout(&self, p: &Peer, node: &Node) -> Option<(Frame, [f32; 4], f32, bool)> {
@@ -288,7 +291,7 @@ impl Desktop {
                 return None;
             }
             if n.spatial_panel {
-                if n.spatial_policy == "head_horizon_spawn"
+                if ["head_horizon_spawn", cognitive_widgets::POLICY].contains(&n.spatial_policy.as_str())
                     && !p.spawn_frames.contains_key(&n.node_id)
                 {
                     return None;
@@ -340,39 +343,53 @@ impl Desktop {
         &self,
         eyes: [xr_agent_avatar::Eye; 2],
     ) -> (Option<xr_agent_avatar::Presentation>, Option<&str>) {
-        let Some(dock) = self.peers.values().find(|peer| {
+        self.companion_scene().map_or((None, None), |scene| {
+            (
+                xr_agent_avatar::present(scene, eyes),
+                scene.deictic_target(),
+            )
+        })
+    }
+
+    pub fn companion_scene(&self) -> Option<hyperspace_scene::backend::CompanionScene<'_>> {
+        let dock = self.peers.values().find(|peer| {
             peer.endpoint == "dock"
                 && peer.role == Some(Role::ShellChrome)
                 && peer.root.policy == taskbar::POLICY
-        }) else {
-            return (None, None);
-        };
+        })?;
         let translate = |mut frame: Frame| {
             frame.position = add(frame.position, self.ui_offset);
             frame
         };
         let visible_frame = |key: &str| {
-            self.windows.get(key).filter(|window| self.visible_window(window))?;
+            self.windows
+                .get(key)
+                .filter(|window| self.visible_window(window))?;
             self.window_frame(key, 0).map(translate)
         };
         let focus = self.focus.as_deref().and_then(visible_frame);
-        let fullscreen_media = self.focus.as_ref()
+        let fullscreen_media = self
+            .focus
+            .as_ref()
             .and_then(|key| self.windows.get(key))
             .is_some_and(|window| window.state["fullscreen"] == true);
-        let docked = xr_agent_avatar::Presence::Docked;
-        let (presence, target_id) = self.agent_presence.as_ref()
-            .map_or((&docked, None), |(_, state, target)| (state, target.as_deref()));
-        let target = target_id.and_then(visible_frame);
-        let presentation = xr_agent_avatar::present(
-            self.agent_skin,
-            presence,
-            eyes,
-            translate(self.root_frame(dock)),
+        let (progress, target) =
+            self.agent_presence
+                .as_ref()
+                .map_or((None, None), |(_, state, target)| {
+                    let target = target
+                        .as_deref()
+                        .and_then(|id| visible_frame(id).map(|frame| (frame, id)));
+                    (state.progress(), target)
+                });
+        Some(hyperspace_scene::backend::CompanionScene {
+            model: self.agent_skin.model(),
+            dock: translate(self.root_frame(dock)),
             focus,
             target,
-            fullscreen_media,
-        );
-        (presentation, target.filter(|_| !fullscreen_media).and(target_id))
+            progress,
+            fullscreen: fullscreen_media,
+        })
     }
 
     fn selected_flat_window(&self) -> Option<&str> {
@@ -514,6 +531,8 @@ impl Desktop {
                         0.75
                     } else if node.kind == "SurfaceReference" {
                         2.
+                    } else if node.style_id == "agent.ghost" {
+                        1.5
                     } else if button || glass {
                         1.
                     } else {
@@ -525,6 +544,8 @@ impl Desktop {
                         0.25
                     } else if node.kind == "SurfaceReference" {
                         0.5
+                    } else if node.style_id == "agent.ghost" {
+                        0.32
                     } else if button {
                         0.18
                     } else if glass {
@@ -742,7 +763,9 @@ impl Desktop {
         }
         let mut groups = BTreeMap::new();
         for draw in draws {
-            let Source::Node(owner, id) = &draw.source else { continue };
+            let Source::Node(owner, id) = &draw.source else {
+                continue;
+            };
             let peer = &self.peers[owner];
             let node = &peer.nodes[id];
             if !self.batches_shell_node(peer, node) {
@@ -754,28 +777,49 @@ impl Desktop {
             }
             let (_, group) = self.node_base(peer, node);
             let hovered = self.hovers.values().any(|(p, n)| p == owner && n == id);
-            let pressed = self.captures.values().any(|capture|
-                matches!(&capture.target, Target::Node(p, n) if p == owner && n == id));
-            groups.entry(group).or_insert_with(|| (base, Vec::new())).1.push(ShellPanelNode {
-                node, rect, radius: draw.radius, rim: draw.rim, hovered, pressed,
-            });
+            let pressed = self.captures.values().any(
+                |capture| matches!(&capture.target, Target::Node(p, n) if p == owner && n == id),
+            );
+            groups
+                .entry(group)
+                .or_insert_with(|| (base, Vec::new()))
+                .1
+                .push(ShellPanelNode {
+                    node,
+                    rect,
+                    radius: draw.radius,
+                    rim: draw.rim,
+                    hovered,
+                    pressed,
+                });
         }
-        groups.into_iter().map(|(group, (base, mut nodes))| {
-            let [mut left, mut top, mut right, mut bottom] = [0., 0., base.logical[0], base.logical[1]];
-            for n in &nodes {
-                let [x, y, width, height] = n.rect;
-                left = left.min(x.floor());
-                top = top.min(y.floor());
-                right = right.max((x + width).ceil());
-                bottom = bottom.max((y + height).ceil());
-            }
-            let frame = base.curved_rect([left, top, (right - left).ceil(), (bottom - top).ceil()], 0.);
-            for n in &mut nodes {
-                n.rect[0] -= left;
-                n.rect[1] -= top;
-            }
-            ShellPanel { id: format!("shell-panel:{group}"), frame, nodes }
-        }).collect()
+        groups
+            .into_iter()
+            .map(|(group, (base, mut nodes))| {
+                let [mut left, mut top, mut right, mut bottom] =
+                    [0., 0., base.logical[0], base.logical[1]];
+                for n in &nodes {
+                    let [x, y, width, height] = n.rect;
+                    left = left.min(x.floor());
+                    top = top.min(y.floor());
+                    right = right.max((x + width).ceil());
+                    bottom = bottom.max((y + height).ceil());
+                }
+                let frame = base.curved_rect(
+                    [left, top, (right - left).ceil(), (bottom - top).ceil()],
+                    0.,
+                );
+                for n in &mut nodes {
+                    n.rect[0] -= left;
+                    n.rect[1] -= top;
+                }
+                ShellPanel {
+                    id: format!("shell-panel:{group}"),
+                    frame,
+                    nodes,
+                }
+            })
+            .collect()
     }
 
     pub fn panels(
@@ -807,36 +851,71 @@ impl Desktop {
             let logical = shell.frame.logical.map(|n| n as u32);
             let scale = (2048. / logical[0].max(logical[1]) as f64).min(2.);
             let [width, height] = logical.map(|n| (n as f64 * scale).round().max(1.) as u32);
-            let key = json!([logical, shell.nodes.iter().map(|n| {
-                let widget = n.node;
-                json!([widget.kind, widget.text, widget.icon_id, widget.style_id, widget.enabled,
-                    widget.value, widget.min, widget.max, n.rect, n.radius, n.rim, n.hovered, n.pressed])
-            }).collect::<Vec<_>>()]);
-            let cached = self.raster_cache.get(&shell.id).and_then(|entries| entries.front());
+            let key = json!([
+                logical,
+                shell
+                    .nodes
+                    .iter()
+                    .map(|n| {
+                        let widget = n.node;
+                        json!([
+                            widget.kind,
+                            widget.text,
+                            widget.icon_id,
+                            widget.style_id,
+                            widget.enabled,
+                            widget.value,
+                            widget.min,
+                            widget.max,
+                            n.rect,
+                            n.radius,
+                            n.rim,
+                            n.hovered,
+                            n.pressed
+                        ])
+                    })
+                    .collect::<Vec<_>>()
+            ]);
+            let cached = self
+                .raster_cache
+                .get(&shell.id)
+                .and_then(|entries| entries.front());
             let pixels = match cached {
                 Some((old, pixels)) if old == &key => Arc::clone(pixels),
                 _ => {
                     let pixels = Arc::new(PanelPixels::Owned(rasterize(
-                        Tile::ShellPanel(&shell.nodes), logical, [width, height], theme,
+                        Tile::ShellPanel(&shell.nodes),
+                        logical,
+                        [width, height],
+                        theme,
                     )?));
                     updates.push((shell.id.clone(), key, Arc::clone(&pixels)));
                     pixels
                 }
             };
             live.insert(shell.id.clone());
-            panels.push(Panel { id: shell.id, width, height, bgra: pixels, damage: None });
+            panels.push(Panel {
+                id: shell.id,
+                width,
+                height,
+                bgra: pixels,
+                damage: None,
+            });
         }
         self.raster_cache.retain(|id, _| live.contains(id));
         for (id, key, pixels) in updates {
-            self.raster_cache.insert(id, VecDeque::from([(key, pixels)]));
+            self.raster_cache
+                .insert(id, VecDeque::from([(key, pixels)]));
         }
         let mut hits = 0usize;
         let mut misses = 0usize;
         for draw in draws {
-            if self.batched_draw(&draw) || matches!(
-                self.surface_source(&draw.source),
-                SurfaceSource::ImportedBuffer(_)
-            ) {
+            if self.batched_draw(&draw)
+                || matches!(
+                    self.surface_source(&draw.source),
+                    SurfaceSource::ImportedBuffer(_)
+                )
+            {
                 continue;
             }
             if let Source::Window(k) = &draw.source {
@@ -953,24 +1032,30 @@ impl Desktop {
         self.prepared_panels = panels;
         Ok(Some((&self.prepared_panels, true)))
     }
-    pub fn prepared_panels(&self) -> &[Panel] { &self.prepared_panels }
+    pub fn prepared_panels(&self) -> &[Panel] {
+        &self.prepared_panels
+    }
     pub fn panel_poses(&self) -> Vec<Geometry> {
         let theme = ukui_theme();
         let draws = self.draws();
-        let mut geometry: Vec<_> = self.shell_panels(&draws).into_iter().map(|shell| Geometry {
-            source: SurfaceSource::PanelRaster,
-            id: shell.id.clone(),
-            frame: shell.frame,
-            radius: 0.,
-            rim: 0.,
-            border: 0.,
-            material: 0.,
-            anchor: shell.frame.position,
-            group: shell.id,
-            layer: 0.,
-            tint: [1.; 4],
-            controls: [0.; 4],
-        }).collect();
+        let mut geometry: Vec<_> = self
+            .shell_panels(&draws)
+            .into_iter()
+            .map(|shell| Geometry {
+                source: SurfaceSource::PanelRaster,
+                id: shell.id.clone(),
+                frame: shell.frame,
+                radius: 0.,
+                rim: 0.,
+                border: 0.,
+                material: 0.,
+                anchor: shell.frame.position,
+                group: shell.id,
+                layer: 0.,
+                tint: [1.; 4],
+                controls: [0.; 4],
+            })
+            .collect();
         geometry.extend(draws.into_iter()
             .filter(|draw| !self.batched_draw(draw))
             .map(|d| {
@@ -1245,7 +1330,7 @@ impl Desktop {
             let target = match &draw.source {
                 Source::Node(id, node) => {
                     let n = &self.peers[id].nodes[node];
-                    if ["Text", "Icon"].contains(&n.kind.as_str()) {
+                    if ["Text", "Icon"].contains(&n.kind.as_str()) || n.style_id == "agent.ghost" {
                         continue;
                     }
                     if n.enabled
@@ -1303,6 +1388,18 @@ impl Desktop {
             }
         }
         pick
+    }
+
+    pub fn observe_gaze(&mut self, gaze: Option<([f32; 3], [f32; 3])>) {
+        self.observe_cognitive_gaze(gaze);
+        if !self.semantic_subscribers.is_empty() {
+            let pick = gaze.and_then(|(origin, direction)| {
+                self.nearest_ray_pick(sub(origin, self.ui_offset), direction)
+            });
+            self.semantic_ray("eye_gaze", pick.as_ref().and_then(|p| {
+                p.target.as_ref().map(|target| (target, p.xy, p.distance))
+            }));
+        }
     }
 
     pub fn pointer_target(
@@ -1449,7 +1546,10 @@ impl Desktop {
     fn host_pointer_blocked(&self, source: &str) -> bool {
         source == HOST_POINTER_SOURCE
             && !self.captures.contains_key(source)
-            && self.captures.keys().any(|key| key.starts_with("controller_ray:"))
+            && self
+                .captures
+                .keys()
+                .any(|key| key.starts_with("controller_ray:"))
     }
 
     /// Move the legacy seat to the hovered surface before scrolling. A capture
@@ -1521,6 +1621,27 @@ impl Desktop {
         source: &str,
     ) -> Result<()> {
         self.ray_action(origin, direction, phase, source, 272, false)
+    }
+
+    /// Called by the compositor's action bindings, never from component IPC.
+    pub fn ray_controller_select(
+        &mut self,
+        origin: [f32; 3],
+        direction: [f32; 3],
+        phase: &str,
+        source: &str,
+    ) -> Result<()> {
+        if self.trusted_controller_seat
+            && self.peers.contains_key(&super::trusted_gate::PANEL_OWNER)
+        {
+            let pick = self.nearest_ray_pick(sub(origin, self.ui_offset), direction);
+            let target = match pick.as_ref().and_then(|hit| hit.target.as_ref()) {
+                Some(Target::Node(super::trusted_gate::PANEL_OWNER, id)) => Some(id.as_str()),
+                _ => None,
+            };
+            return self.trusted_snapshot_controller_hit(target, phase, source);
+        }
+        self.ray(origin, direction, phase, source)
     }
     pub fn ray_button(
         &mut self,
@@ -1598,10 +1719,20 @@ impl Desktop {
             }
         }
         let pick = self.nearest_ray_pick(origin, direction);
+        if pick.as_ref().is_some_and(|pick| {
+            matches!(
+                pick.target,
+                Some(Target::Node(super::trusted_gate::PANEL_OWNER, _))
+            )
+        }) {
+            return Ok(());
+        }
         if phase == "hover" || phase == "press" {
-            self.semantic_ray(source, pick.as_ref().and_then(|p| {
-                p.target.as_ref().map(|target| (target, p.xy, p.distance))
-            }));
+            self.semantic_ray(
+                source,
+                pick.as_ref()
+                    .and_then(|p| p.target.as_ref().map(|target| (target, p.xy, p.distance))),
+            );
         }
         let grabbable = (phase == "press")
             .then(|| {

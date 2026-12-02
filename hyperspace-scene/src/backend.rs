@@ -1,5 +1,6 @@
 //! Scene handed from the window manager to a presentation backend.
 use super::{Geometry, Panel};
+use super::spatial::Frame;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Sky {
@@ -15,6 +16,37 @@ pub struct Scene<'a> {
     pub updated_panels: Option<&'a [Panel]>,
     pub theme: Sky,
     pub panorama_visible: bool,
+    pub companion: Option<CompanionScene<'a>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompanionModel {
+    Crystal,
+    Bird,
+    Porcelain,
+    Dot,
+    Capsule,
+    Halo,
+}
+
+impl CompanionModel {
+    pub const ALL: [Self; 6] = [Self::Crystal, Self::Bird, Self::Porcelain, Self::Dot, Self::Capsule, Self::Halo];
+}
+
+#[derive(Clone, Copy)]
+pub struct CompanionScene<'a> {
+    pub model: CompanionModel,
+    pub dock: Frame,
+    pub focus: Option<Frame>,
+    pub target: Option<(Frame, &'a str)>,
+    pub progress: Option<f32>,
+    pub fullscreen: bool,
+}
+
+impl<'a> CompanionScene<'a> {
+    pub fn deictic_target(self) -> Option<&'a str> {
+        self.target.filter(|_| !self.fullscreen).map(|(_, id)| id)
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]

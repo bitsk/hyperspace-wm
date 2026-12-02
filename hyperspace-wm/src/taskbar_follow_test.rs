@@ -6,14 +6,14 @@ use xr_spatial_kit::{Scene, Widget, taskbar};
 
 fn peer(d: &Desktop, id: u64, scene: Scene) -> Peer {
     Peer {
-        socket: SeqPacket::connect(&d.path).unwrap(),
+        socket: Some(SeqPacket::connect(&d.path).unwrap()),
         id,
         generation: "1".into(),
         endpoint: if id == 1 { "dock" } else { "system_ui" }.into(),
         role: Some(Role::ShellChrome),
         capabilities: CAPABILITIES.iter().map(|s| s.to_string()).collect(),
         revision: 1,
-        passive_orbit_surface: None,
+        widget_surfaces: BTreeMap::new(),
         spawn_frames: BTreeMap::new(),
         nodes: scene
             .widgets
@@ -1421,7 +1421,7 @@ fn semantic_tap_socket_is_idle_and_coalesces_workspace_changes() {
 
 #[test]
 fn passive_orbit_delta_reuses_geometry_and_disconnect_reclaims_the_native_scene() {
-    use xr_component_ipc::{CognitiveOrbitCard, CognitiveOrbitDelta};
+    use xr_component_ipc::{CognitiveWidgetSurface, WidgetDelta};
 
     let dir = std::env::temp_dir().join(format!(
         "xr-orbit-card-{}-{}",
@@ -1433,13 +1433,16 @@ fn passive_orbit_delta_reuses_geometry_and_disconnect_reclaims_the_native_scene(
     d.observe_view_bounds([-50., 50.]).unwrap();
     let mut own = peer(&d, 1, Scene::new([1.; 2], [1.; 2], [0.; 3], "world_locked"));
     own.role = Some(Role::CognitiveAgent);
-    d.upsert_passive_orbit(
+    d.upsert_cognitive_surface(
         &mut own,
-        CognitiveOrbitCard {
-            surface_id: "task".into(),
-            compact: true,
-            lines: vec!["Indexing 1/3".into()],
-        },
+        serde_json::from_value::<CognitiveWidgetSurface>(json!({
+            "surface_id": "task",
+            "material": "lumen.mist_card",
+            "size_preset": "compact_pill",
+            "widgets": [{"kind":"status_chip","binding":"progress"}],
+            "data_model": {"progress":"Indexing 1/3"}
+        }))
+        .unwrap(),
     )
     .unwrap();
     d.peers.insert(own.id, own);
@@ -1448,28 +1451,29 @@ fn passive_orbit_delta_reuses_geometry_and_disconnect_reclaims_the_native_scene(
     let raster = d
         .prepared_panels()
         .iter()
-        .find(|p| p.id == "node:1:agent-orbit-line-0")
+        .find(|p| p.id == "node:1:agent-widget:task:label:0")
         .unwrap()
         .bgra
         .clone();
     assert_eq!(
         before
             .iter()
-            .filter(|p| p.id == "node:1:agent-orbit-background")
+            .filter(|p| p.id == "node:1:agent-widget:task:background:0")
             .count(),
         1
     );
 
     let mut own = d.peers.remove(&1).unwrap();
-    d.patch_passive_orbit(
+    d.patch_cognitive_surface(
         &mut own,
-        CognitiveOrbitDelta {
-            surface_id: "task".into(),
-            updates: vec![(0, "Indexing 2/3".into())],
-        },
+        serde_json::from_value::<WidgetDelta>(json!({
+            "surface_id":"task",
+            "patch":[{"op":"replace","path":"/data_model/progress","value":"Indexing 2/3"}]
+        }))
+        .unwrap(),
     )
     .unwrap();
-    let updated = &own.nodes["agent-orbit-line-0"];
+    let updated = &own.nodes["agent-widget:task:label:0"];
     assert_eq!(updated.text, "Indexing 2/3");
     d.peers.insert(own.id, own);
 
@@ -1485,7 +1489,7 @@ fn passive_orbit_delta_reuses_geometry_and_disconnect_reclaims_the_native_scene(
     let new_raster = &d
         .prepared_panels()
         .iter()
-        .find(|p| p.id == "node:1:agent-orbit-line-0")
+        .find(|p| p.id == "node:1:agent-widget:task:label:0")
         .unwrap()
         .bgra;
     assert!(!Arc::ptr_eq(&raster, new_raster));
@@ -1496,4 +1500,81 @@ fn passive_orbit_delta_reuses_geometry_and_disconnect_reclaims_the_native_scene(
     d.panels(xr_shell_raster::rasterize, false).unwrap();
     assert!(d.prepared_panels().is_empty());
     assert!(d.panel_poses().is_empty());
+}
+
+#[test]
+fn interactive_widget_routes_a_captured_release_and_expiry_retires_capture() {
+    let dir = std::env::temp_dir().join(format!(
+        "xr-widget-input-{}-{}",
+        std::process::id(),
+        monotonic()
+    ));
+    let mut d = Desktop::new(&dir.join("shell.sock"), false).unwrap();
+    d.set_ui_anchor(Some([0.; 3]));
+    d.set_xr_focus(true);
+    let eye = [0., 1.6, 0.];
+    d.observe_horizon_head(eye, [0., 0., 0., 1.]);
+    d.observe_view_bounds([-50., 50.]).unwrap();
+    let socket = SeqPacket::connect(&d.path).unwrap();
+    socket
+        .send(
+            &json!({"type":"Hello","request_id":"1","payload":{
+                "protocol_major":2,"endpoint":"widget-test","role":"cognitive_agent",
+                "required_capabilities":["core.v1","scene.cognitive-widget.v1"],"optional_capabilities":[]
+            }}),
+            &[],
+        )
+        .unwrap();
+    d.tick().unwrap();
+    let welcome = socket.recv(0).unwrap().unwrap().message;
+    assert_eq!(welcome["type"], "Welcome");
+    let identity = &welcome["payload"];
+    let id = identity["component_id"]
+        .as_str()
+        .unwrap()
+        .parse::<u64>()
+        .unwrap();
+    socket
+        .send(
+            &json!({"type":"CognitiveWidgetSurface","request_id":"2",
+                "session_generation":identity["session_generation"],
+                "component_id":identity["component_id"],
+                "component_generation":identity["component_generation"],
+                "payload":{
+                    "surface_id":"settings","material":"lumen.mist_card","size_preset":"compact_pill",
+                    "ttl_ms":1000,"data_model":{"enabled":false},
+                    "widgets":[{"kind":"toggle_pill","label":"Local mode","binding":"enabled",
+                        "action":"switch","hit_deg":2.2}]
+                }
+            }),
+            &[],
+        )
+        .unwrap();
+    d.tick().unwrap();
+    assert_eq!(
+        socket.recv(0).unwrap().unwrap().message["type"],
+        "CognitiveWidgetApplied"
+    );
+    let key = "agent-widget:settings:control:0";
+    let widget = &d.peers[&id];
+    let frame = d.node_frame(widget, &widget.nodes[key]).unwrap();
+    let delta = sub(frame.position, eye);
+    let ray = scale(delta, dot(delta, delta).sqrt().recip());
+    d.ray(eye, ray, "press", "controller_ray:left").unwrap();
+    assert!(d.has_pointer_capture("controller_ray:left"));
+    assert!(socket.recv(0).unwrap().is_none());
+    d.ray(eye, ray, "release", "controller_ray:left").unwrap();
+    let action = socket.recv(0).unwrap().unwrap().message;
+    assert_eq!(action["type"], "CognitiveWidgetAction");
+    assert_eq!(
+        action["payload"],
+        json!({"surface_id":"settings","action":"switch","value":true})
+    );
+
+    d.ray(eye, ray, "press", "controller_ray:left").unwrap();
+    let mut peer = d.peers.remove(&id).unwrap();
+    d.refresh_cognitive_surfaces(&mut peer, Instant::now() + Duration::from_secs(2));
+    assert!(peer.nodes.is_empty());
+    assert!(!d.has_pointer_capture("controller_ray:left"));
+    assert!(socket.recv(0).unwrap().is_none());
 }

@@ -1,0 +1,522 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+use super::*;
+use sha2::{Digest, Sha256};
+use std::{io::Read, os::fd::AsFd};
+use xr_component_ipc::{
+    TrustedSnapshotApproval, TrustedSnapshotPending, TrustedSnapshotRequest, TrustedSnapshotResult,
+    sealed_snapshot,
+};
+use xr_spatial_kit::Widget;
+
+pub(super) const PANEL_OWNER: u64 = 0;
+const PANEL: &str = "protected-snapshot-panel";
+const APPROVE: &str = "protected-approve";
+const CANCEL: &str = "protected-cancel";
+const APPROVAL_TTL: Duration = Duration::from_secs(20);
+const COLLECTION_TTL: Duration = Duration::from_secs(5);
+const MAX_SNAPSHOT_PIXELS: u32 = 3840 * 2160;
+
+pub(super) struct Pending {
+    owner: u64,
+    target: String,
+    operation_sha256: String,
+    expires: Instant,
+    focus_epoch: u64,
+    pressed: Option<(String, bool)>,
+    receipt: Option<String>,
+}
+
+fn fresh_receipt() -> Result<String> {
+    let mut bytes = [0u8; 24];
+    fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+impl Desktop {
+    /// The owning compositor registers the native OpenXR action seat.
+    pub fn attach_trusted_controller_seat(&mut self) {
+        self.trusted_controller_seat = !self.debug;
+    }
+
+    pub(super) fn request_trusted_snapshot(
+        &mut self,
+        peer: &Peer,
+        request: &str,
+        intent: TrustedSnapshotRequest,
+    ) -> Result<()> {
+        ensure!(
+            self.trusted_controller_seat && self.focused && !self.single_window_trial,
+            "trusted controller seat is unavailable"
+        );
+        ensure!(
+            self.trusted_snapshot.is_none(),
+            "a protected approval is already pending"
+        );
+        let key = self.focus.clone().context("no focused snapshot target")?;
+        ensure!(
+            intent.surface_id == super::cognitive::surface_id(&key),
+            "snapshot target must be the currently focused surface"
+        );
+        let window = self.windows.get(&key).context("focused surface expired")?;
+        self.contiguous_snapshot_window(window, &key)?;
+        let (eye, orientation) = self.horizon_head.context("binocular pose unavailable")?;
+        let angular_width = self
+            .cognitive_fov()
+            .context("display aperture unavailable")?;
+        ensure!(
+            angular_width >= 30.,
+            "display aperture cannot fit the protected panel"
+        );
+        let operation_sha256 = format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(&(
+                "xr-single-window-snapshot.v1",
+                &self.session,
+                peer.id,
+                self.focus_epoch,
+                &intent.surface_id,
+            ))?)
+        );
+        let logical = [520., 204.];
+        let title: String = window.state["title"]
+            .as_str()
+            .or_else(|| window.state["app_id"].as_str())
+            .filter(|title| !title.is_empty())
+            .unwrap_or("当前窗口")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .take(48)
+            .collect();
+        let nodes = [
+            Widget::horizon_panel(PANEL, logical, [0.52, 0.204], 0., -9., 1.),
+            Widget::card(
+                "protected-background",
+                [0., 0., 520., 204.],
+                "panel.background",
+            )
+            .parent(PANEL),
+            Widget::text(
+                "protected-title",
+                [24., 18., 472., 34.],
+                "允许读取一张窗口快照？",
+                "text.primary",
+            )
+            .parent(PANEL),
+            Widget::text(
+                "protected-target",
+                [24., 60., 472., 36.],
+                &title,
+                "text.primary",
+            )
+            .parent(PANEL),
+            Widget::button(
+                CANCEL,
+                [24., 124., 228., 56.],
+                "取消",
+                "protected:cancel",
+                "button.secondary",
+            )
+            .parent(PANEL),
+            Widget::button(
+                APPROVE,
+                [268., 124., 228., 56.],
+                "允许一次",
+                "protected:approve",
+                "button.primary",
+            )
+            .parent(PANEL),
+        ];
+        let mut panel = Peer {
+            socket: None,
+            id: PANEL_OWNER,
+            generation: self.session.clone(),
+            endpoint: Role::ProtectedPanelShell.name().into(),
+            role: Some(Role::ProtectedPanelShell),
+            capabilities: Vec::new(),
+            revision: 0,
+            widget_surfaces: BTreeMap::new(),
+            nodes: BTreeMap::new(),
+            spawn_frames: BTreeMap::new(),
+            root: Root::default(),
+            used_buffers: UsedSnapshotIds::default(),
+        };
+        for widget in nodes {
+            let node: Node = serde_json::from_value(widget.upsert())?;
+            panel.nodes.insert(node.node_id.clone(), node);
+        }
+        Self::freeze_spawn_frames(&mut panel, (eye, orientation));
+        peer.send(
+            &self.session,
+            "TrustedSnapshotPending",
+            request,
+            serde_json::to_value(TrustedSnapshotPending {
+                operation_sha256: operation_sha256.clone(),
+            })?,
+        )?;
+        self.cancel("protected confirmation opened");
+        self.peers.insert(PANEL_OWNER, panel);
+        self.trusted_snapshot = Some(Pending {
+            owner: peer.id,
+            target: key,
+            operation_sha256,
+            expires: Instant::now() + APPROVAL_TTL,
+            focus_epoch: self.focus_epoch,
+            pressed: None,
+            receipt: None,
+        });
+        self.changed();
+        Ok(())
+    }
+
+    fn contiguous_snapshot_window(&self, window: &Window, key: &str) -> Result<()> {
+        ensure!(
+            self.visible_window(window),
+            "snapshot target is not visible"
+        );
+        ensure!(
+            !self.external_windows.contains(key),
+            "the active DMA-BUF backend does not expose an authorized readback provider"
+        );
+        ensure!(
+            window.frame != 0
+                && window.width > 0
+                && window.height > 0
+                && window
+                    .width
+                    .checked_mul(window.height)
+                    .is_some_and(|n| n <= MAX_SNAPSHOT_PIXELS),
+            "snapshot target has no supported frame"
+        );
+        Ok(())
+    }
+
+    fn close_gate_panel(&mut self) {
+        if self.peers.remove(&PANEL_OWNER).is_some() {
+            self.changed();
+        }
+    }
+
+    pub(super) fn expire_trusted_snapshot(&mut self) -> Result<()> {
+        if self.trusted_snapshot.as_ref().is_some_and(|gate| {
+            !self.focused
+                || self.focus_epoch != gate.focus_epoch
+                || Instant::now() >= gate.expires
+                || !self.windows.contains_key(&gate.target)
+        }) {
+            self.cancel_trusted_snapshot()?;
+        }
+        Ok(())
+    }
+
+    fn cancel_trusted_snapshot(&mut self) -> Result<()> {
+        if let Some(gate) = self.trusted_snapshot.take() {
+            self.close_gate_panel();
+            self.send_gate_event(
+                gate.owner,
+                "TrustedSnapshotCancelled",
+                json!({"operation_sha256":gate.operation_sha256}),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn cancel_trusted_snapshot_if_owned(&mut self, owner: u64) {
+        if self
+            .trusted_snapshot
+            .as_ref()
+            .is_some_and(|gate| gate.owner == owner)
+        {
+            self.trusted_snapshot = None;
+            self.close_gate_panel();
+        }
+    }
+
+    pub(super) fn cancel_trusted_press(&mut self, source: &str) {
+        if let Some(gate) = &mut self.trusted_snapshot
+            && gate
+                .pressed
+                .as_ref()
+                .is_some_and(|(owner, _)| owner == source)
+        {
+            gate.pressed = None;
+        }
+    }
+
+    pub(super) fn trusted_snapshot_controller_hit(
+        &mut self,
+        target: Option<&str>,
+        phase: &str,
+        source: &str,
+    ) -> Result<()> {
+        self.expire_trusted_snapshot()?;
+        let Some(gate) = &mut self.trusted_snapshot else {
+            return Ok(());
+        };
+        if gate.receipt.is_some() {
+            return Ok(());
+        }
+        let button = match target {
+            Some(APPROVE) => Some(true),
+            Some(CANCEL) => Some(false),
+            _ => None,
+        };
+        if phase == "press" && gate.pressed.is_none() {
+            gate.pressed = button.map(|button| (source.into(), button));
+        }
+        if !gate
+            .pressed
+            .as_ref()
+            .is_some_and(|(owner, _)| owner == source)
+        {
+            return Ok(());
+        }
+        if phase == "drag" && gate.pressed.as_ref().map(|(_, button)| *button) != button {
+            gate.pressed = None;
+        }
+        if phase != "release" {
+            return Ok(());
+        }
+        let Some((_, pressed_button)) = gate.pressed.take() else {
+            return Ok(());
+        };
+        if button != Some(pressed_button) {
+            return Ok(());
+        }
+        if !pressed_button {
+            return self.cancel_trusted_snapshot();
+        }
+        let receipt = fresh_receipt()?;
+        let approval = TrustedSnapshotApproval {
+            operation_sha256: gate.operation_sha256.clone(),
+            receipt: receipt.clone(),
+        };
+        gate.receipt = Some(receipt);
+        gate.expires = Instant::now() + COLLECTION_TTL;
+        let owner = gate.owner;
+        self.close_gate_panel();
+        self.send_gate_event(
+            owner,
+            "TrustedSnapshotApproved",
+            serde_json::to_value(approval)?,
+        )?;
+        Ok(())
+    }
+
+    fn send_gate_event(&mut self, owner: u64, kind: &str, payload: Value) -> Result<()> {
+        let Some(peer) = self.peers.get(&owner) else {
+            self.cancel_trusted_snapshot_if_owned(owner);
+            return Ok(());
+        };
+        if let Err(error) = peer.send_event(&self.session, kind, payload) {
+            eprintln!("XR_TRUSTED_GATE_EVENT_FAILED owner={owner} error={error:#}");
+            if let Some(peer) = self.peers.remove(&owner) {
+                self.disconnect(&peer)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn collect_trusted_snapshot(
+        &mut self,
+        peer: &Peer,
+        request: &str,
+        approval: TrustedSnapshotApproval,
+    ) -> Result<()> {
+        let gate = self
+            .trusted_snapshot
+            .as_ref()
+            .context("no pending snapshot approval")?;
+        ensure!(
+            gate.owner == peer.id
+                && self.focused
+                && gate.focus_epoch == self.focus_epoch
+                && Instant::now() < gate.expires
+                && gate.operation_sha256 == approval.operation_sha256
+                && gate.receipt.as_deref() == Some(approval.receipt.as_str()),
+            "snapshot approval is invalid or expired"
+        );
+        let gate = self
+            .trusted_snapshot
+            .take()
+            .context("snapshot approval consumed")?;
+        let window = self
+            .windows
+            .get(&gate.target)
+            .context("snapshot surface expired")?;
+        self.contiguous_snapshot_window(window, &gate.target)?;
+        let stride = window.width * 4;
+        let pixels = window.pixels.read();
+        ensure!(
+            pixels.len() == stride as usize * window.height as usize,
+            "snapshot frame does not match its negotiated dimensions"
+        );
+        // The owned WM frame is read exactly once, after approval was consumed.
+        let fd = unsafe {
+            sealed_snapshot(
+                pixels.as_ptr(),
+                stride as usize,
+                &[[0, 0, window.width as i32, window.height as i32]],
+            )?
+        };
+        let readonly = fs::File::open(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .context("reopen sealed snapshot read-only")?;
+        let payload = serde_json::to_value(TrustedSnapshotResult {
+            operation_sha256: gate.operation_sha256,
+            width: window.width,
+            height: window.height,
+            stride,
+            frame: window.frame,
+        })?;
+        let packet = peer.envelope(&self.session, "TrustedSnapshotResult", request, payload);
+        peer.socket()?.send_fds_nowait(&packet, &[readonly.as_fd()])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn protected_snapshot_survives_real_socket_handoff_and_is_single_use() {
+        let dir = std::env::temp_dir().join(format!(
+            "xr-trusted-snapshot-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
+        ));
+        let mut desktop = Desktop::new(&dir.join("shell.sock"), false).unwrap();
+        desktop.attach_trusted_controller_seat();
+        desktop.set_xr_focus(true);
+        desktop.set_ui_anchor(Some([0.; 3]));
+        let eye = [0., 1.6, 0.];
+        desktop.observe_horizon_head(eye, [0., 0., 0., 1.]);
+        desktop.observe_view_bounds([-50., 50.]).unwrap();
+        let image = (1..=16).collect::<Vec<u8>>();
+        let key = "7:4".to_owned();
+        desktop.windows.insert(
+            key.clone(),
+            Window {
+                owner: 7,
+                state: json!({"title":"Snapshot test window","role":"toplevel","mapped":true}),
+                width: 2,
+                height: 2,
+                pixels: Arc::new(PanelPixels::Owned(image.clone())),
+                position: [0., 1.6, -2.],
+                rotation: [0.; 3],
+                placed: true,
+                size: [0.6, 0.6],
+                frame: 4,
+                last_submission: 4,
+                opaque: true,
+                minimized: false,
+                curved: false,
+            },
+        );
+        desktop.focus = Some(key);
+        let connection = SeqPacket::connect(&desktop.path).unwrap();
+        connection.send(&json!({"type":"Hello","request_id":"1","payload":{
+            "protocol_major":2,"endpoint":"snapshot-test","role":Role::CognitiveAgent.name(),
+            "required_capabilities":["core.v1","trusted-snapshot.v1"],"optional_capabilities":[]
+        }}), &[]).unwrap();
+        desktop.tick().unwrap();
+        let welcome = connection.recv(0).unwrap().unwrap().message;
+        assert_eq!(welcome["type"], "Welcome");
+        let send = |kind: &str, number: &str, payload: Value| {
+            connection
+                .send(
+                    &json!({"type":kind,"request_id":number,"payload":payload,
+                        "session_generation":welcome["payload"]["session_generation"],
+                        "component_id":welcome["payload"]["component_id"],
+                        "component_generation":welcome["payload"]["component_generation"]
+                    }),
+                    &[],
+                )
+                .unwrap();
+        };
+        send(
+            "TrustedSnapshotRequest",
+            "2",
+            json!({"surface_id":"surface-7.4"}),
+        );
+        desktop.tick().unwrap();
+        let packet = connection.recv(0).unwrap().unwrap();
+        assert_eq!(packet.message["type"], "TrustedSnapshotPending");
+        assert!(packet.fds.is_empty());
+        let digest = packet.message["payload"]["operation_sha256"].clone();
+        send(
+            "TrustedSnapshotCollect",
+            "3",
+            json!({"operation_sha256":digest,"receipt":"unissued"}),
+        );
+        desktop.tick().unwrap();
+        let denied = connection.recv(0).unwrap().unwrap();
+        assert_eq!(denied.message["type"], "Error");
+        assert!(denied.fds.is_empty());
+        assert!(Role::parse(Role::ProtectedPanelShell.name()).is_none());
+
+        desktop.panels(xr_shell_raster::rasterize, false).unwrap();
+        let button = desktop
+            .panel_poses()
+            .into_iter()
+            .find(|panel| panel.id == "node:0:protected-approve")
+            .unwrap();
+        let direction = hyperspace_scene::spatial::sub(button.frame.position, eye);
+        let length = direction.iter().map(|v| v * v).sum::<f32>().sqrt();
+        let direction = direction.map(|v| v / length);
+        desktop
+            .ray(eye, direction, "press", HOST_POINTER_SOURCE)
+            .unwrap();
+        desktop
+            .ray(eye, direction, "release", HOST_POINTER_SOURCE)
+            .unwrap();
+        assert!(connection.recv(0).unwrap().is_none());
+        desktop
+            .ray_controller_select(eye, direction, "press", "controller_ray:right")
+            .unwrap();
+        desktop
+            .ray_controller_select(eye, direction, "release", "controller_ray:right")
+            .unwrap();
+        let approved = connection.recv(0).unwrap().unwrap();
+        assert_eq!(approved.message["type"], "TrustedSnapshotApproved");
+        assert!(approved.fds.is_empty());
+        assert_eq!(approved.message["payload"]["operation_sha256"], digest);
+        let approval = approved.message["payload"].clone();
+        send("TrustedSnapshotCollect", "4", approval.clone());
+        desktop.tick().unwrap();
+        let mut result = connection.recv(0).unwrap().unwrap();
+        assert_eq!(result.message["type"], "TrustedSnapshotResult");
+        assert_eq!(result.fds.len(), 1);
+        let details: TrustedSnapshotResult =
+            serde_json::from_value(result.message["payload"].take()).unwrap();
+        let mut file = fs::File::from(result.fds.remove(0));
+        details.verify_file(&file).unwrap();
+        let mut readback = Vec::new();
+        file.read_to_end(&mut readback).unwrap();
+        assert_eq!(readback, image);
+        send("TrustedSnapshotCollect", "5", approval);
+        desktop.tick().unwrap();
+        let denied = connection.recv(0).unwrap().unwrap();
+        assert_eq!(denied.message["type"], "Error");
+        assert!(denied.fds.is_empty());
+        assert!(!desktop.peers.contains_key(&PANEL_OWNER));
+        send(
+            "TrustedSnapshotRequest",
+            "6",
+            json!({"surface_id":"surface-7.4"}),
+        );
+        desktop.tick().unwrap();
+        let second = connection.recv(0).unwrap().unwrap();
+        assert_eq!(second.message["type"], "TrustedSnapshotPending");
+        desktop.trusted_snapshot.as_mut().unwrap().expires = Instant::now();
+        desktop.tick().unwrap();
+        let expired = connection.recv(0).unwrap().unwrap();
+        assert_eq!(expired.message["type"], "TrustedSnapshotCancelled");
+        assert!(expired.fds.is_empty());
+        assert!(!desktop.peers.contains_key(&PANEL_OWNER));
+        drop(connection);
+        drop(desktop);
+        fs::remove_dir(dir).unwrap();
+    }
+}
