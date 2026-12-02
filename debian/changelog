@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen2) unstable; urgency=medium
+
+  * Render Direct preset selection as geometry and report cognitive session state.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 02 Dec 2026 12:16:08 +0800
+
 hyperspace-wm (1.0.0~lumen1) unstable; urgency=medium
 
   * Package the Lumen component for distribution builds.

@@ -1038,24 +1038,34 @@ impl Desktop {
     pub fn panel_poses(&self) -> Vec<Geometry> {
         let theme = ukui_theme();
         let draws = self.draws();
-        let mut geometry: Vec<_> = self
-            .shell_panels(&draws)
-            .into_iter()
-            .map(|shell| Geometry {
-                source: SurfaceSource::PanelRaster,
-                id: shell.id.clone(),
-                frame: shell.frame,
-                radius: 0.,
-                rim: 0.,
-                border: 0.,
-                material: 0.,
-                anchor: shell.frame.position,
-                group: shell.id,
-                layer: 0.,
-                tint: [1.; 4],
-                controls: [0.; 4],
-            })
-            .collect();
+        let mut geometry = Vec::new();
+        let active = self.aether_theme.as_ref().and_then(|theme| match theme {
+            AetherTheme::Official { id } => id.id().strip_prefix("aether."),
+            _ => None,
+        });
+        for shell in self.shell_panels(&draws) {
+            let selection = active.and_then(|preset| shell.nodes.iter().find(|n| {
+                n.node.enabled && n.node.kind == "Button" &&
+                    n.node.action_id.strip_prefix("theme:") == Some(preset)
+            }));
+            if let Some(selected) = selection {
+                let [x, y, width, height] = selected.rect;
+                let rect = [x + width * 0.25, y + height - 9., width * 0.5, 4.];
+                let frame = shell.frame.curved_rect(rect, 0.002);
+                geometry.push(Geometry {
+                    source: SurfaceSource::AnalyticGlass,
+                    id: format!("aether-selection:{}", selected.node.node_id),
+                    frame, radius: 2., rim: 0., border: 0., material: 0.,
+                    anchor: shell.frame.position, group: shell.id.clone(), layer: 0.002,
+                    tint: [0.38, 0.84, 1., 1.], controls: [0.; 4],
+                });
+            }
+            geometry.push(Geometry {
+                source: SurfaceSource::PanelRaster, id: shell.id.clone(), frame: shell.frame,
+                radius: 0., rim: 0., border: 0., material: 0., anchor: shell.frame.position,
+                group: shell.id, layer: 0., tint: [1.; 4], controls: [0.; 4],
+            });
+        }
         geometry.extend(draws.into_iter()
             .filter(|draw| !self.batched_draw(draw))
             .map(|d| {

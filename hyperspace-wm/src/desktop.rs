@@ -924,7 +924,7 @@ impl Desktop {
                 root.position = [0.9, 1.6, -1.8];
             }
             p.root = root;
-            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
+            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","aether_selection_geometry":self.direct_shell_panels,"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
             println!("XR_COMPONENT_CONNECTED id={} role={:?}", p.id, p.role);
             self.changed();
             return Ok(());
@@ -1823,6 +1823,13 @@ impl Desktop {
                     "skin": skin, "fullscreen_convergence": self.fullscreen_convergence,
                     "horizontal_fov_deg": self.cognitive_fov(),
                     "snapshot_access": self.snapshot_access, "snapshot_events": self.snapshot_events,
+                    "cognitive_widget_surfaces": self.peers.values().map(|peer| peer.widget_surfaces.len()).sum::<usize>(),
+                    "companion_dock_available": self.companion_scene().is_some(),
+                    "companion_presence": match self.agent_presence.as_ref().map(|p| &p.1) {
+                        Some(xr_agent_avatar::Presence::Working { .. }) => "working",
+                        Some(xr_agent_avatar::Presence::Deictic { .. }) => "deictic",
+                        _ => "docked",
+                    },
                 }))?;
             }
             "CompanionSkin" => {

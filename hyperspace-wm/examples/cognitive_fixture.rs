@@ -31,7 +31,11 @@ fn main() -> Result<()> {
     wm.set_xr_focus(true);
     wm.set_ui_anchor(Some([0.; 3]));
     wm.observe_horizon_head(eye, orientation);
-    if args.next().is_none() {
+    let mode = args.next().unwrap_or_default();
+    if mode == "direct-panels" {
+        wm.use_direct_shell_panels();
+    }
+    if mode != "no-view" {
         wm.observe_view_bounds([-fov, fov])?;
     }
     let (tx, rx) = mpsc::channel();
@@ -44,12 +48,21 @@ fn main() -> Result<()> {
     });
     println!("ready");
     let mut timings: Option<Vec<u64>> = None;
+    let mut selection_panel = None;
+    let mut selection_raster_changes = 0u64;
     loop {
         let started = Instant::now();
         wm.tick()?;
         wm.observe_horizon_head(eye, orientation);
         wm.animate(0.005);
-        wm.panels(xr_shell_raster::rasterize, false)?;
+        if let Some((panels, _)) = wm.panels(xr_shell_raster::rasterize, false)? {
+            for panel in panels.iter().filter(|p| p.id.ends_with(":control-space")) {
+                if selection_panel.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &panel.bgra)) {
+                    selection_panel = Some(std::sync::Arc::clone(&panel.bgra));
+                    selection_raster_changes += 1;
+                }
+            }
+        }
         if let Some(samples) = &mut timings {
             samples.push(started.elapsed().as_micros() as u64);
         }
@@ -101,6 +114,8 @@ fn main() -> Result<()> {
                         println!(
                             "{}",
                             json!({"theme":wm.aether_theme().map(AetherTheme::id),"windows":windows,"stats":snapshot["stats"],"companion":companion,
+                            "selection_raster_changes":selection_raster_changes,
+                            "selection_marker":wm.panel_poses().into_iter().find(|p|p.id.starts_with("aether-selection:")).map(|p|p.id),
                             "peers":snapshot["components"].as_array().context("no peer list")?.len(),
                             "fds":std::fs::read_dir("/proc/self/fd")?.count()})
                         );
