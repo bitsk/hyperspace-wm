@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
     sync::mpsc,
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use xr_component_ipc::{AetherPreset, AetherTheme};
 
@@ -43,15 +43,39 @@ fn main() -> Result<()> {
         }
     });
     println!("ready");
+    let mut timings: Option<Vec<u64>> = None;
     loop {
+        let started = Instant::now();
         wm.tick()?;
         wm.observe_horizon_head(eye, orientation);
         wm.animate(0.005);
         wm.panels(xr_shell_raster::rasterize, false)?;
+        if let Some(samples) = &mut timings {
+            samples.push(started.elapsed().as_micros() as u64);
+        }
         match rx.try_recv() {
             Ok(line) => {
                 let line = line?;
                 match line.as_str() {
+                    "start-timing" => {
+                        timings = Some(Vec::new());
+                        println!("ok");
+                    }
+                    "finish-timing" => {
+                        let mut samples = timings.take().context("no timing interval")?;
+                        samples.sort_unstable();
+                        let n = samples.len();
+                        ensure!(n > 0, "empty timing interval");
+                        println!(
+                            "{}",
+                            json!({
+                                "iterations": n,
+                                "p95_us": samples[(n * 95).div_ceil(100) - 1],
+                                "peak_us": samples[n - 1],
+                                "over_90hz_budget": samples.iter().filter(|&&t| t > 11_111).count()
+                            })
+                        );
+                    }
                     "state" => {
                         let snapshot = wm.snapshot();
                         let eyes = [-0.032, 0.032].map(|x| xr_agent_avatar::Eye {
