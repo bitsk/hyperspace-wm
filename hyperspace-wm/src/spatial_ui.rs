@@ -1362,7 +1362,7 @@ impl Desktop {
     }
     // One occlusion/rounding/curve query serves input and visible feedback.
     fn nearest_ray_pick(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<RayPick> {
-        let mut pick = None;
+        let mut pick: Option<RayPick> = None;
         let mut nearest = f32::MAX;
         let mut nearest_direct = false;
         let mut nearest_edge = f32::MAX;
@@ -1403,7 +1403,20 @@ impl Desktop {
                 let edge = hit_frame.rounded_distance_m(xy, draw.radius);
                 let coplanar = (t - nearest).abs() < 0.0001;
                 let better = if coplanar {
-                    (direct && !nearest_direct)
+                    // A cached panel paints its children over its background at
+                    // identical optical depth. Match that panel's paint order,
+                    // including disabled widgets which cover the nodes below.
+                    let later_in_panel = direct && nearest_direct && match (&draw.source, pick.as_ref().and_then(|p| p.node.as_ref())) {
+                        (Source::Node(owner, node), Some((prior_owner, prior))) if owner == prior_owner => {
+                            let peer = &self.peers[owner];
+                            let current = &peer.nodes[node];
+                            let previous = &peer.nodes[prior];
+                            self.batches_shell_node(peer, current) && self.batches_shell_node(peer, previous)
+                                && self.node_base(peer, current).1 == self.node_base(peer, previous).1
+                        }
+                        _ => false,
+                    };
+                    later_in_panel || (direct && !nearest_direct)
                         || (direct == nearest_direct && !direct && edge < nearest_edge)
                 } else {
                     t < nearest
@@ -1724,9 +1737,7 @@ impl Desktop {
         phase: &str,
         source: &str,
     ) -> Result<()> {
-        if self.trusted_controller_seat
-            && self.peers.contains_key(&super::trusted_gate::PANEL_OWNER)
-        {
+        if self.trusted_controller_seat && self.physical_approval_pending() {
             let pick = self.nearest_ray_pick(sub(origin, self.ui_offset), direction);
             let target = match pick.as_ref().and_then(|hit| hit.target.as_ref()) {
                 Some(Target::Node(super::trusted_gate::PANEL_OWNER, id)) => Some(id.as_str()),

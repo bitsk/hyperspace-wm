@@ -71,6 +71,12 @@ impl Desktop {
             .push_back((self.snapshot_event_sequence, outcome));
     }
 
+    pub fn physical_approval_pending(&self) -> bool {
+        self.peers.contains_key(&PANEL_OWNER)
+            && (self.trusted_snapshot.as_ref().is_some_and(|pending| pending.receipt.is_none())
+                || self.synapse_prompt.is_some())
+    }
+
     /// The owning compositor registers the native OpenXR action seat.
     pub fn attach_trusted_controller_seat(&mut self) {
         self.trusted_controller_seat = !self.debug;

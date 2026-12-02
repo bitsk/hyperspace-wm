@@ -1150,6 +1150,14 @@ fn direct_shell_panel_keeps_paint_and_hits_on_the_same_curved_island() {
     let at = batch.point(uv, 0.);
     close(control.position, at);
     let normal = batch.normal_at(uv);
+    let origin = add(at, scale(normal, 1.));
+    let source = "controller_ray:right";
+    assert_eq!(d.pointer_target(source, origin, scale(normal, -1.)).as_deref(), Some("node:1:action"));
+    d.ray_controller_select(origin, scale(normal, -1.), "press", source).unwrap();
+    assert!(d.has_pointer_capture(source));
+    d.ray_controller_select(origin, scale(normal, -1.), "release", source).unwrap();
+    assert!(!d.has_pointer_capture(source));
+
     let (xy, _) = control
         .project(add(at, scale(normal, 0.4)), scale(normal, -1.))
         .unwrap();
