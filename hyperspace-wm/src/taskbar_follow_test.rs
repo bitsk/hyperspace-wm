@@ -1676,3 +1676,22 @@ fn dock_clearance_includes_window_buttons_for_different_aspects() {
         assert!(((p[1] - eye[1]).atan2(p[0].hypot(p[2])) - dock_top).to_degrees() >= 3.);
     }
 }
+
+#[test]
+fn newly_mapped_wide_window_is_visible_from_the_current_heading() {
+    use hyperspace_scene::spatial::{Frame, sub, user_facing};
+    let eye = [0.3, 1.6, 0.2];
+    let head = (eye, [0., 1., 0., 0.]); // turned away from tracking origin
+    let logical = [1024., 768.];
+    let size = [1.59, 1.1];
+    let mut placed = Vec::new();
+    for _ in 0..5 {
+        let position = Desktop::spawn_position(head, size, logical, &placed);
+        let ray = sub(position, eye);
+        assert!(ray[2] > 0. && ray[0].atan2(ray[2]).abs().to_degrees() <= 24.01);
+        assert!(placed.iter().all(|f| {
+            f.project(eye, ray).is_none_or(|(xy, t)| !f.inside(xy) || t > 1.)
+        }));
+        placed.push(Frame::new(position, size, logical, user_facing(position, eye)));
+    }
+}

@@ -409,7 +409,7 @@ impl Desktop {
         (self.visible_window(w) && w.has_window_controls() && !w.curved).then_some(key.as_str())
     }
 
-    fn window_frame(&self, k: &str, level: u32) -> Option<Frame> {
+    pub(super) fn window_frame(&self, k: &str, level: u32) -> Option<Frame> {
         let w = self.windows.get(k)?;
         if let Some(orbit) = &self.orbit
             && w.state["parent_surface_id"].is_null()

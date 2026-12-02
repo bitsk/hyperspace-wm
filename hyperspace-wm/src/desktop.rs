@@ -3006,6 +3006,34 @@ impl Desktop {
         changed
     }
 
+    fn spawn_position(
+        (eye, q): ([f32; 3], [f32; 4]),
+        size: [f32; 2],
+        logical: [f32; 2],
+        occupied: &[hyperspace_scene::spatial::Frame],
+    ) -> [f32; 3] {
+        use hyperspace_scene::spatial::{add, horizon_spawn, scale, sub};
+        // Prefer a clear central reading position. If the central field is
+        // already covered, place the new centre in front of the nearest hit.
+        let mut best = ([0.; 3], -1.);
+        for yaw in [0., -24., 24.] {
+            let position = Self::above_dock(eye, horizon_spawn(eye, q, yaw, 0., 1.8), size, logical);
+            let direction = sub(position, eye);
+            let clearance = occupied.iter().filter_map(|frame| {
+                let (xy, distance) = frame.project(eye, direction)?;
+                (frame.inside(xy) && distance > 0.).then_some(distance)
+            }).fold(1.03_f32, f32::min);
+            if clearance >= 1.03 {
+                return position;
+            }
+            if clearance > best.1 {
+                best = (direction, clearance);
+            }
+        }
+        let position = add(eye, scale(best.0, (best.1 - 0.03).clamp(0.45, 1.)));
+        Self::above_dock(eye, position, size, logical)
+    }
+
     /// Only called with position-valid stereo views. A node freezes once per visible lifetime.
     pub fn observe_horizon_head(&mut self, position: [f32; 3], q: [f32; 4]) {
         self.horizon_head = None;
@@ -3024,51 +3052,23 @@ impl Desktop {
         self.horizon_head = Some(head);
         // A window may arrive before the first valid stereo pose. Leave it
         // invisible until it can be placed in a real horizon frame.
-        let mut occupied: Vec<_> = self
-            .windows
-            .values()
-            .filter(|w| {
-                w.placed && w.has_window_controls() && w.state["workspace"] == self.workspace
-            })
-            .map(|w| (w.position, w.size))
-            .collect();
-        for w in self.windows.values_mut().filter(|w| !w.placed) {
-            // Pack by angular extent within a tier. When the central field is
-            // full, use a distinct depth and pitch instead of cycling coplanar slots.
-            let mut slot = 0usize;
-            let position = loop {
-                let tier = slot / 3;
-                let distance = 1.8 + tier as f32 * 0.20;
-                let yaw = [0., -35., 35.][slot % 3];
-                let pitch = -(tier as f32 * 1.5).min(15.);
-                let candidate =
-                    hyperspace_scene::spatial::horizon_spawn(head.0, head.1, yaw, pitch, distance);
-                let candidate = Self::above_dock(head.0,candidate,w.size,Self::logical(w));
-                let v = hyperspace_scene::spatial::sub(candidate, head.0);
-                let blocked = occupied.iter().any(|(pos, size)| {
-                    let other = hyperspace_scene::spatial::sub(*pos, head.0);
-                    let d = hyperspace_scene::spatial::dot(other, other).sqrt();
-                    if (d - distance).abs() >= 0.15 {
-                        return false;
-                    }
-                    let separation = (hyperspace_scene::spatial::dot(v, other)
-                        / (distance * d).max(0.001))
-                    .clamp(-1., 1.)
-                    .acos();
-                    let widths = (w.size[0] / (2. * distance)).atan()
-                        + (size[0] / (2. * d.max(0.001))).atan();
-                    separation < widths + 3f32.to_radians()
-                });
-                if !blocked {
-                    break candidate;
+        if self.windows.values().any(|w| !w.placed && w.state["mapped"] != false) {
+            use hyperspace_scene::spatial::Frame;
+            let mut occupied: Vec<_> = self.windows.iter()
+                .filter(|(_, w)| self.visible_window(w) && w.has_window_controls())
+                .filter_map(|(key, _)| self.window_frame(key, 0))
+                .collect();
+            for window in self.windows.values_mut().filter(|w| !w.placed && w.state["mapped"] != false) {
+                let logical = Self::logical(window);
+                let position = Self::spawn_position(head, window.size, logical, &occupied);
+                window.position = position;
+                window.rotation = hyperspace_scene::spatial::user_facing(position, head.0);
+                window.placed = true;
+                if window.has_window_controls() && window.state["parent_surface_id"].is_null() {
+                    occupied.push(Frame::new(position, window.size, logical, window.rotation));
                 }
-                slot += 1;
-            };
-            w.position = position;
-            w.rotation = hyperspace_scene::spatial::user_facing(position, head.0);
-            w.placed = true;
-            occupied.push((position, w.size));
-            self.dirty = true;
+                self.dirty = true;
+            }
         }
         for peer in self.peers.values_mut() {
             if Self::freeze_spawn_frames(peer, head) {
