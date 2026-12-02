@@ -88,6 +88,22 @@ pub fn rasterize(
                 None,
             );
         }
+        Tile::CoverOutline => {
+            let radius = theme.radius("cover") - 1.5;
+            let outline = rounded_path([1.5, 1.5, rect[2] - 3., rect[3] - 3.], radius)?;
+            let mut paint = sk::Paint::default();
+            paint.set_color(sk::Color::WHITE);
+            canvas.pixels.stroke_path(
+                &outline,
+                &paint,
+                &sk::Stroke {
+                    width: 3.,
+                    ..Default::default()
+                },
+                canvas.scale,
+                None,
+            );
+        }
         Tile::Transparent => {}
         Tile::Resize { left } => {
             let d = if left {
@@ -160,6 +176,7 @@ impl Canvas {
             size: theme.font_size,
             weight: 500,
             tabular_numbers: false,
+            centered: false,
         };
         let style = theme.typography.get(name).unwrap_or(&default);
         let family = theme
@@ -173,7 +190,7 @@ impl Canvas {
             ink,
             style.size,
             style.weight as u16,
-            center,
+            center || style.centered,
             family,
             style.tabular_numbers,
         );
@@ -288,7 +305,8 @@ impl Canvas {
                 .contains(&id)
             {
                 let [r,g,b,_] = ink.map(|v| (255. * v).round() as u8);
-                options.style_sheet = Some(format!("svg {{color:#{r:02x}{g:02x}{b:02x}}} path {{fill:currentColor}}"));
+                let fill = if id.starts_with("xr-") { "" } else { "path {fill:currentColor}" };
+                options.style_sheet = Some(format!("svg {{color:#{r:02x}{g:02x}{b:02x}}} {fill}"));
             }
             let tree = usvg::Tree::from_data(&data, &options)
                 .with_context(|| format!("decode SVG icon {}", path.display()))?;
@@ -403,11 +421,8 @@ impl Canvas {
     }
 }
 
-fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Theme) -> Result<()> {
-    let [x, y, width, height] = item.rect;
-    if matches!(item.node.kind.as_str(), "Card" | "Button" | "Slider") {
-        let [r, g, b, mut a] = theme.colour(&item.node.style_id);
-        let radius = item.radius.clamp(0., width.min(height) * 0.5);
+fn rounded_path([x,y,width,height]: [f32;4], radius: f32) -> Result<sk::Path> {
+        let radius = radius.clamp(0., width.min(height) * 0.5);
         let arc = 0.5522848 * radius;
         let (right, bottom) = (x + width, y + height);
         let mut path = sk::PathBuilder::new();
@@ -442,7 +457,36 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
         path.line_to(x, y + radius);
         path.cubic_to(x, y + radius - arc, x + radius - arc, y, x + radius, y);
         path.close();
-        let path = path.finish().context("shell panel node outline")?;
+        path.finish().context("shell panel node outline")
+}
+
+fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Theme) -> Result<()> {
+    let [x, y, width, height] = item.rect;
+    if matches!(item.node.kind.as_str(), "Card" | "Button" | "Slider") {
+        let mut colour = theme.colour(&item.node.style_id);
+        let control_feedback = item.node.kind == "Button"
+            && matches!(
+                item.node.style_id.as_str(),
+                "tile.surface"
+                    | "tile.active"
+                    | "app.cell"
+                    | "dock.pill"
+                    | "dock.pill-on"
+                    | "cover.surface"
+                    | "cover.selected"
+            );
+        if control_feedback && (item.hovered || item.pressed) && item.node.style_id != "app.cell" {
+            let target = theme.colour(if item.pressed {
+                "tile.active"
+            } else {
+                "tile.hover"
+            });
+            for (channel, toward) in colour[..3].iter_mut().zip(target) {
+                *channel += (toward - *channel) * 0.64;
+            }
+        }
+        let [r, g, b, mut a] = colour;
+        let path = rounded_path(item.rect, item.radius)?;
         if item.pressed {
             a += (1. - a) * 0.25;
         } else if item.hovered {
@@ -457,18 +501,33 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
         let control = item.node.kind == "Button" && item.node.style_id.starts_with("agent.");
         if item.rim > 0. || protected || control {
             let [r, g, b, _] = theme.colour("text.primary");
-            paint.set_color(if protected {
+            paint.set_color(if control_feedback && (item.hovered || item.pressed) {
+                sk::Color::from_rgba(r, g, b, 0.58).context("spatial highlight")?
+            } else if protected {
                 sk::Color::from_rgba(r, g, b, 0.72).context("protected outline")?
             } else if control { sk::Color::from_rgba(r,g,b,0.32).context("control outline")? } else { sk::Color::from_rgba8(255, 255, 255, 40) });
             let stroke = sk::Stroke {
-                width: if protected { 3. } else if control { 1.5 } else { item.rim },
+                width: if control_feedback && item.hovered {
+                    2.
+                } else if protected {
+                    3.
+                } else if control {
+                    1.5
+                } else {
+                    item.rim
+                },
                 ..Default::default()
             };
             canvas
                 .pixels
                 .stroke_path(&path, &paint, &stroke, canvas.scale, None);
         }
-        if item.node.kind == "Slider" && item.node.style_id != "agent.slider" {
+        if item.node.kind == "Slider"
+            && !matches!(
+                item.node.style_id.as_str(),
+                "agent.slider" | "slider.capsule"
+            )
+        {
             let fraction = ((item.node.value - item.node.min)
                 / (item.node.max - item.node.min).max(0.0001))
             .clamp(0., 1.);
@@ -547,6 +606,21 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
                 );
             }
         }
+        "Slider" if node.style_id == "slider.capsule" => {
+            let fraction = ((node.value - node.min) / (node.max - node.min)).clamp(0., 1.);
+            for (length, style) in [(w, "tile.active"), (w * fraction, "slider.fill")] {
+                if length <= 0. {
+                    continue;
+                }
+                let path = rounded_path([x, y, length, h], h * 0.5)?;
+                let [r, g, b, a] = theme.colour(style);
+                let mut paint = sk::Paint::default();
+                paint.set_color(sk::Color::from_rgba(r, g, b, a).context("volume capsule colour")?);
+                canvas
+                    .pixels
+                    .fill_path(&path, &paint, sk::FillRule::Winding, canvas.scale, None);
+            }
+        }
         "Slider" if node.style_id == "agent.slider" => {
             let track = [x + 10., y + h - 10., (w - 20.).max(0.), 3.];
             let fraction = ((node.value - node.min) / (node.max - node.min)).clamp(0., 1.);
@@ -575,7 +649,7 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
         }
         "Text" => {
             let token = match node.style_id.as_str() {
-                s if s.starts_with("taskbar.") || s == "agent.text" => s,
+                s if theme.typography.contains_key(s) => s,
                 _ if node.node_id.contains("title") => "title",
                 _ => "body",
             };
@@ -591,6 +665,35 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
                 token,
                 false,
             );
+        }
+        "Icon" if node.style_id == "app.art" => {
+            let width = (w * canvas.scale.sx).round().clamp(1., 2048.) as u32;
+            let height = (h * canvas.scale.sy).round().clamp(1., 2048.) as u32;
+            let mut slot = Canvas {
+                pixels: sk::Pixmap::new(width, height).context("allocate application icon")?,
+                scale: sk::Transform::from_scale(width as f32 / w, height as f32 / h),
+            };
+            if !slot.icon([0., 0., w, h], &node.icon_id, ink)? {
+                slot.symbolic(
+                    [w * 0.25, h * 0.25, w * 0.5, h * 0.5],
+                    "ukui-xr-launcher",
+                    ink,
+                )?;
+            }
+            let paint = sk::Paint {
+                shader: sk::Pattern::new(
+                    slot.pixels.as_ref(),
+                    sk::SpreadMode::Pad,
+                    sk::FilterQuality::Bilinear,
+                    1.,
+                    sk::Transform::from_row(w / width as f32, 0., 0., h / height as f32, x, y),
+                ),
+                ..Default::default()
+            };
+            let outline = rounded_path(rect, theme.radius("icon-slot"))?;
+            canvas
+                .pixels
+                .fill_path(&outline, &paint, sk::FillRule::Winding, canvas.scale, None);
         }
         "Icon" if node.style_id == "agent.cover" => {
             let preset = xr_component_ipc::AetherPreset::ALL

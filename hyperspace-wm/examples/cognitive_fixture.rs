@@ -34,6 +34,7 @@ fn main() -> Result<()> {
     let mode = args.next().unwrap_or_default();
     if mode == "direct-panels" {
         wm.use_direct_shell_panels();
+        wm.synchronize_appearance_with_scan();
     }
     if mode != "no-view" {
         wm.observe_view_bounds([-fov, fov])?;
@@ -88,6 +89,29 @@ fn main() -> Result<()> {
                                 "over_90hz_budget": samples.iter().filter(|&&t| t > 11_111).count()
                             })
                         );
+                    }
+                    "settle" if mode == "direct-panels" => {
+                        wm.finish_aether_transition(wm.aether_revision());
+                        println!("ok");
+                    }
+                    "layout" => {
+                        let mut items = Vec::new();
+                        loop {
+                            let page = wm.layout(items.len(), 32);
+                            items.extend(
+                                page["items"]
+                                    .as_array()
+                                    .context("layout page")?
+                                    .iter()
+                                    .cloned(),
+                            );
+                            if items.len()
+                                >= page["total"].as_u64().context("layout count")? as usize
+                            {
+                                break;
+                            }
+                        }
+                        println!("{}", json!({"eye":eye, "items":items}));
                     }
                     "state" => {
                         let snapshot = wm.snapshot();

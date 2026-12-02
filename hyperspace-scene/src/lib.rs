@@ -7,6 +7,7 @@ use xr_component_ipc::Node;
 /// Pixels needed on a cache miss. Geometry-only decorations use a transparent tile.
 pub enum Tile<'a> {
     Transparent,
+    CoverOutline,
     Node(&'a Node),
     ShellPanel(&'a [ShellPanelNode<'a>]),
     Window {

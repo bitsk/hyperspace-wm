@@ -127,6 +127,7 @@ impl Desktop {
         self.aether_theme = Some(theme);
         self.aether_revision = self.aether_revision.wrapping_add(1);
         self.palette_pending = true;
+        self.dirty = true; // Move the cover outline as soon as the selection changes.
         if first || !self.scan_controls_appearance {
             self.finish_aether_transition(self.aether_revision);
         }

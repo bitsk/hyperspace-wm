@@ -274,6 +274,19 @@ impl Desktop {
             return None;
         }
         let mut rect = node.rect;
+        if node.kind == "Icon"
+            && matches!(node.style_id.as_str(), "tile.surface" | "app.art")
+            && self
+                .hovers
+                .values()
+                .any(|(owner, target)| *owner == p.id && target == &node.parent_id)
+        {
+            for axis in 0..2 {
+                let extra = rect[axis + 2] * (xr_spatial_kit::controls::HOVER_SCALE - 1.);
+                rect[axis] -= extra * 0.5;
+                rect[axis + 2] += extra;
+            }
+        }
         if rect[2] <= 0. || rect[3] <= 0. {
             return None;
         }
@@ -530,9 +543,23 @@ impl Desktop {
                     && ["dock.app-icon", "dock.active-icon", "dock.status-icon"]
                         .contains(&node.style_id.as_str());
                 let glass = node.kind == "Card"
-                    && ["dock.background", "panel.background"].contains(&node.style_id.as_str());
+                    && [
+                        "dock.background",
+                        "panel.background",
+                        "panel.glass",
+                        "dock.island",
+                    ]
+                    .contains(&node.style_id.as_str());
                 let radius = if node.kind == "Text" || node.kind == "Icon" {
                     0.
+                } else if node.style_id == "slider.capsule" || node.style_id == "dock.island" {
+                    node.rect[3] / 2.
+                } else if node.style_id == "panel.glass" {
+                    self.shell_theme.radius("panel")
+                } else if matches!(node.style_id.as_str(), "tile.surface" | "tile.active") {
+                    self.shell_theme.radius("tile")
+                } else if matches!(node.style_id.as_str(), "cover.surface" | "cover.selected") {
+                    self.shell_theme.radius("cover")
                 } else if node.kind == "Slider" {
                     11.
                 } else if node.style_id == "dock.background" {
@@ -886,6 +913,33 @@ impl Desktop {
         let mut live: BTreeSet<_> = draws.iter().map(|d| d.id.clone()).collect();
         let mut updates = Vec::new();
         for shell in self.shell_panels(&draws) {
+            if let Some(selected) = self.selected_cover(&shell) {
+                let cache_id = "aether-cover-outline";
+                let logical = [selected.rect[2], selected.rect[3]].map(|v| v.round() as u32);
+                let [width, height] = logical.map(|v| v * 2);
+                let pixels = if let Some((_, cached)) =
+                    self.raster_cache.get(cache_id).and_then(|e| e.front())
+                {
+                    Arc::clone(cached)
+                } else {
+                    let pixels = Arc::new(PanelPixels::Owned(rasterize(
+                        Tile::CoverOutline,
+                        logical,
+                        [width, height],
+                        theme,
+                    )?));
+                    updates.push((cache_id.into(), Value::Null, Arc::clone(&pixels)));
+                    pixels
+                };
+                live.insert(cache_id.into());
+                panels.push(Panel {
+                    id: format!("aether-selection:{}", selected.node.node_id),
+                    width,
+                    height,
+                    bgra: pixels,
+                    damage: None,
+                });
+            }
             let logical = shell.frame.logical.map(|n| n as u32);
             let scale = (2048. / logical[0].max(logical[1]) as f64).min(2.);
             let [width, height] = logical.map(|n| (n as f64 * scale).round().max(1.) as u32);
@@ -1073,30 +1127,31 @@ impl Desktop {
     pub fn prepared_panels(&self) -> &[Panel] {
         &self.prepared_panels
     }
+    fn selected_cover<'a, 'n>(&self, shell: &'a ShellPanel<'n>) -> Option<&'a ShellPanelNode<'n>> {
+        let AetherTheme::Official { id } = self.aether_theme.as_ref()? else {
+            return None;
+        };
+        let preset = id.id().strip_prefix("aether.")?;
+        shell.nodes.iter().find(|n| {
+            n.node.enabled
+                && n.node.kind == "Button"
+                && n.node.action_id.strip_prefix("theme:") == Some(preset)
+        })
+    }
     pub fn panel_poses(&self) -> Vec<Geometry> {
         let palette = Arc::clone(&self.shell_theme);
         let theme = palette.as_ref();
         let draws = self.draws();
         let mut geometry = Vec::new();
-        let active = self.aether_theme.as_ref().and_then(|theme| match theme {
-            AetherTheme::Official { id } => id.id().strip_prefix("aether."),
-            _ => None,
-        });
         for shell in self.shell_panels(&draws) {
-            let selection = active.and_then(|preset| shell.nodes.iter().find(|n| {
-                n.node.enabled && n.node.kind == "Button" &&
-                    n.node.action_id.strip_prefix("theme:") == Some(preset)
-            }));
-            if let Some(selected) = selection {
-                let [x, y, width, height] = selected.rect;
-                let rect = [x + width * 0.25, y + height - 9., width * 0.5, 4.];
-                let frame = shell.frame.curved_rect(rect, 0.002);
+            if let Some(selected) = self.selected_cover(&shell) {
+                let frame = shell.frame.curved_rect(selected.rect, 0.002);
                 geometry.push(Geometry {
-                    source: SurfaceSource::AnalyticGlass,
+                    source: SurfaceSource::PanelRaster,
                     id: format!("aether-selection:{}", selected.node.node_id),
-                    frame, radius: 2., rim: 0., border: 0., material: 0.,
+                    frame, radius: 0., rim: 0., border: 0., material: 0.,
                     anchor: shell.frame.position, group: shell.id.clone(), layer: 0.002,
-                    tint: [0.38, 0.84, 1., 1.], controls: [0.; 4],
+                    tint: theme.colour("accent"), controls: [0.; 4],
                 });
             }
             geometry.push(Geometry {
