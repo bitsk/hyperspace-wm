@@ -104,7 +104,7 @@ impl WidgetSurface {
                 let n = number(binding);
                 let fill = w * ((n - min) / (max - min)).clamp(0., 1.);
                 vec![
-                    label(&format!("{title}  {n:.2}"), [x, y, w, h - 14.]),
+                    label(&format!("{title}  {n}"), [x, y, w, h - 14.]),
                     Widget::card(
                         &self.slot("track", index),
                         [x, y + h - 12., w, 8.],
@@ -185,7 +185,7 @@ impl WidgetSurface {
                     action.as_str(),
                     "agent.slider",
                 );
-                control.text = format!("{title}  {n:.2}");
+                control.text = format!("{title}  {n}");
                 vec![control]
             }
             TogglePill {
@@ -195,14 +195,14 @@ impl WidgetSurface {
                 ..
             } => {
                 let active = matches!(value(binding), WidgetValue::Toggle(true));
-                let state = if active { "On" } else { "Off" };
+                let state = if active { "开启" } else { "关闭" };
                 vec![button(
                     &format!("{label}  {state}"),
                     action,
                     if active {
-                        "agent.primary"
+                        "agent.switch-on"
                     } else {
-                        "agent.secondary"
+                        "agent.switch-off"
                     },
                 )]
             }
@@ -288,11 +288,8 @@ impl WidgetSurface {
     }
 }
 
-fn validate_widget_palette() -> Result<()> {
+fn validate_widget_palette(theme: &Theme) -> Result<()> {
     use xr_component_ipc::contrast::apca;
-    static VALID: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let valid = VALID.get_or_init(|| {
-        let theme = ukui_theme();
         let lum = |rgb: [f32; 3]| {
             let weights = [0.212_672_9, 0.715_152_2, 0.072_175];
             rgb.into_iter()
@@ -302,7 +299,7 @@ fn validate_widget_palette() -> Result<()> {
         };
         let [r, g, b, a] = theme.colour("text.primary");
         let text = lum([r, g, b]);
-        a == 1.
+        let valid = a == 1.
             && [
                 "agent.panel",
                 "agent.primary",
@@ -313,10 +310,9 @@ fn validate_widget_palette() -> Result<()> {
             .into_iter()
             .all(|background| {
                 let [r, g, b, a] = theme.colour(background);
-                a == 1. && apca(text, lum([r, g, b])) >= 75.
-            })
-    });
-    ensure!(*valid, "native widget palette is below APCA 75");
+                a == 1. && apca(text, lum([r, g, b])).abs() >= 75.
+            });
+    ensure!(valid, "native widget palette is below APCA 75");
     Ok(())
 }
 
@@ -449,7 +445,7 @@ impl Desktop {
         content: CognitiveWidgetSurface,
     ) -> Result<()> {
         content.validate().map_err(anyhow::Error::msg)?;
-        validate_widget_palette()?;
+        validate_widget_palette(&self.shell_theme)?;
         ensure!(
             !content.surface_id.as_str().starts_with(GHOST_PREFIX)
                 && content.container != WidgetContainer::GhostVolume,
@@ -776,5 +772,21 @@ impl Desktop {
             )?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod palette_tests {
+    use super::*;
+
+    #[test]
+    fn dark_and_light_widget_text_meets_contrast_for_extreme_tints() {
+        for dark in [true, false] {
+            for tint in [[0., 0., 0., 1.], [1., 1., 1., 1.], [1., 0., 0., 1.]] {
+                let theme = Theme::from_aether(tint, tint, dark);
+                validate_widget_palette(&theme).unwrap();
+                assert!(theme.colour("protected.panel")[3] >= 0.92);
+            }
+        }
     }
 }

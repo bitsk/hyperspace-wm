@@ -280,6 +280,9 @@ pub struct Desktop {
     moves: BTreeMap<String, crate::motion::WindowMotion>,
     undo: SpatialUndoStack,
     aether_theme: Option<AetherTheme>,
+    shell_theme: Arc<Theme>,
+    palette_revision: u64,
+    dim_passthrough: bool,
     aether_restore_serial: u64,
     aether_presets: Vec<AetherPreset>,
     aether_generated: bool,
@@ -485,6 +488,9 @@ impl Desktop {
             moves: BTreeMap::new(),
             undo: SpatialUndoStack::default(),
             aether_theme: None,
+            shell_theme: Arc::new(Theme::default()),
+            palette_revision: 0,
+            dim_passthrough: false,
             aether_restore_serial: 0,
             aether_presets: Vec::new(),
             aether_generated: false,
@@ -2169,6 +2175,27 @@ impl Desktop {
         payload["window_server_generation"] = w.state["window_server_generation"].clone();
         self.to_endpoint("surface_provider", "SurfaceInput", payload)
     }
+    // Reserve the complete bottom chrome, including the 32 px button, at its
+    // real angular size. Keep the window at its requested binocular distance.
+    fn above_elevation(eye: [f32; 3], position: [f32; 3], size: [f32; 2], logical: [f32; 2], floor: f32) -> [f32; 3] {
+        let [x, y, z] = hyperspace_scene::spatial::sub(position, eye);
+        let horizontal = x.hypot(z);
+        let distance = horizontal.hypot(y);
+        if horizontal < 0.001 { return position; }
+        let bottom = size[1] / 2. + 48. * size[0] / logical[0].max(1.);
+        let pitch = floor + bottom.atan2((distance - 0.016).max(0.01));
+        if y.atan2(horizontal) >= pitch { return position; }
+        let scale = distance * pitch.cos() / horizontal;
+        [eye[0]+x*scale, eye[1]+distance*pitch.sin(), eye[2]+z*scale]
+    }
+
+    fn above_dock(eye: [f32; 3], position: [f32; 3], size: [f32; 2], logical: [f32; 2]) -> [f32; 3] {
+        use xr_spatial_kit::taskbar as dock;
+        let top = (dock::EYE_TO_CENTER[1] + dock::CENTER_SIZE[1]/2.)
+            .atan2(dock::RADIUS_M + dock::CENTER_SIZE[1]/2.);
+        Self::above_elevation(eye, position, size, logical, top + 3.0_f32.to_radians())
+    }
+
     fn apply_layout(&mut self, windows: &[Value]) -> Result<()> {
         ensure!(!windows.is_empty(), "empty window layout");
         let (eye, _) = self
@@ -2190,6 +2217,9 @@ impl Desktop {
                 target.iter().all(|v| v.abs() <= 10.),
                 "invalid window position"
             );
+            let target = if self.peers.values().any(|p| p.role == Some(Role::ShellChrome) && p.root.policy == xr_spatial_kit::taskbar::POLICY) {
+                Self::above_dock(eye,target,window.size,Self::logical(window))
+            } else { target };
             let motion = if window.placed {
                 Some(crate::motion::WindowMotion::new(
                     eye,
@@ -3004,6 +3034,7 @@ impl Desktop {
                 let pitch = -(tier as f32 * 1.5).min(15.);
                 let candidate =
                     hyperspace_scene::spatial::horizon_spawn(head.0, head.1, yaw, pitch, distance);
+                let candidate = Self::above_dock(head.0,candidate,w.size,Self::logical(w));
                 let v = hyperspace_scene::spatial::sub(candidate, head.0);
                 let blocked = occupied.iter().any(|(pos, size)| {
                     let other = hyperspace_scene::spatial::sub(*pos, head.0);

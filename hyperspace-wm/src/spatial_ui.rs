@@ -420,6 +420,26 @@ impl Desktop {
             return None;
         }
         let mut frame = Frame::new(w.position, w.size, logical, w.rotation);
+        // Reserve the gate only while its protected peer is visible. Both hit
+        // testing and drawing use this frame, including the window controls.
+        if w.has_window_controls()
+            && let Some((eye, _)) = self.horizon_head
+            && let Some(gate) = self.peers.get(&super::trusted_gate::PANEL_OWNER)
+                .and_then(|p| p.spawn_frames.get(super::trusted_gate::PANEL))
+        {
+            let g = sub(gate.position, eye);
+            let v = sub(frame.position, eye);
+            let gd = g[0].hypot(g[2]);
+            let vd = v[0].hypot(v[2]);
+            let yaw = (g[0] * v[2] - v[0] * g[2]).atan2(g[0] * v[0] + g[2] * v[2]).abs();
+            if yaw <= (gate.size[0] * 0.5).atan2(gd) + (w.size[0] * 0.5).atan2(vd) + 3_f32.to_radians() {
+                let top = g[1].atan2(gd) + (gate.size[1] * 0.5).atan2(gd) + 3_f32.to_radians();
+                let centre = Self::above_elevation(eye, frame.position, w.size, logical, top);
+                if centre != frame.position {
+                    frame = Frame::new(centre, w.size, logical, hyperspace_scene::spatial::user_facing(centre, eye));
+                }
+            }
+        }
         frame.curve = if w.curved { w.size[0] / WINDOW_ARC } else { 0. };
         if level < 16 && w.state["role"].as_str().is_some_and(|r| r != "toplevel") {
             if let Some(parent) = w.state["parent_surface_id"].as_str() {
@@ -850,7 +870,8 @@ impl Desktop {
         self.panel_pixels_changed = false;
         self.native_window_panels.clear();
         let started = std::time::Instant::now();
-        let theme = ukui_theme();
+        let palette = Arc::clone(&self.shell_theme);
+        let theme = palette.as_ref();
         let mut panels = std::mem::take(&mut self.prepared_panels);
         panels.clear();
         let draws = self.draws();
@@ -861,7 +882,7 @@ impl Desktop {
             let scale = (2048. / logical[0].max(logical[1]) as f64).min(2.);
             let [width, height] = logical.map(|n| (n as f64 * scale).round().max(1.) as u32);
             let key = json!([
-                logical,
+                self.palette_revision, logical,
                 shell
                     .nodes
                     .iter()
@@ -944,7 +965,7 @@ impl Desktop {
                     continue;
                 }
             }
-            let key = self.raster_key(&draw);
+            let key = match draw.source { Source::Window(_) => self.raster_key(&draw), _ => json!([self.palette_revision, self.raster_key(&draw)]) };
             if let Some(pixels) = self
                 .raster_cache
                 .get(&draw.id)
@@ -1045,7 +1066,8 @@ impl Desktop {
         &self.prepared_panels
     }
     pub fn panel_poses(&self) -> Vec<Geometry> {
-        let theme = ukui_theme();
+        let palette = Arc::clone(&self.shell_theme);
+        let theme = palette.as_ref();
         let draws = self.draws();
         let mut geometry = Vec::new();
         let active = self.aether_theme.as_ref().and_then(|theme| match theme {

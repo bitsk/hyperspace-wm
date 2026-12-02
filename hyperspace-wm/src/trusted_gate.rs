@@ -9,7 +9,7 @@ use xr_component_ipc::{
 use xr_spatial_kit::Widget;
 
 pub(super) const PANEL_OWNER: u64 = 0;
-const PANEL: &str = "protected-snapshot-panel";
+pub(super) const PANEL: &str = "protected-snapshot-panel";
 const APPROVE: &str = "protected-approve";
 const CANCEL: &str = "protected-cancel";
 const APPROVAL_TTL: Duration = Duration::from_secs(20);
@@ -218,17 +218,17 @@ impl Desktop {
         );
         let logical = [520., 204.];
         let nodes = [
-            Widget::horizon_panel(PANEL, logical, [0.52, 0.204], 0., -9., 1.),
+            Widget::horizon_panel(PANEL, logical, [0.48, 0.188], 0., -5., 0.86),
             Widget::card(
                 "protected-background",
                 [0., 0., 520., 204.],
-                "panel.background",
+                "protected.panel",
             )
             .parent(PANEL),
             Widget::text(
                 "protected-title",
                 [24., 18., 472., 34.],
-                heading,
+                &format!("⚠  {heading}"),
                 "text.primary",
             )
             .parent(PANEL),
@@ -366,7 +366,7 @@ impl Desktop {
                     .context("invalid fingerprint")
             };
             self.protected_panel(
-                heading,
+                &format!("⚠  {heading}"),
                 &format!(
                     "{} · {}",
                     label("resource")?,

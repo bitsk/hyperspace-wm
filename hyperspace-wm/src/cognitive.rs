@@ -125,7 +125,33 @@ impl Desktop {
     pub(super) fn publish_aether_theme(&mut self, theme: AetherTheme) {
         self.broadcast("AetherThemeChanged", json!(&theme));
         self.aether_theme = Some(theme);
+        self.update_shell_palette();
         self.semantic_dirty = true;
+    }
+
+    pub fn set_passthrough_dim(&mut self, dim: bool) {
+        if self.dim_passthrough != dim {
+            self.dim_passthrough = dim;
+            if matches!(self.aether_theme, Some(AetherTheme::Official { id: AetherPreset::Lingtou })) {
+                self.update_shell_palette();
+            }
+        }
+    }
+
+    fn update_shell_palette(&mut self) {
+        let Some(theme) = &self.aether_theme else { return };
+        let block = match theme {
+            AetherTheme::Official { id } => id.uniform(),
+            AetherTheme::Generated { block, .. } => *block,
+        };
+        let dark = theme.color_scheme().map_or(self.dim_passthrough, |s|
+            s == xr_component_ipc::AetherColorScheme::Dark);
+        let palette = Theme::from_aether(block.glass, block.accent, dark);
+        if palette.colours != self.shell_theme.colours {
+            self.shell_theme = Arc::new(palette);
+            self.palette_revision += 1;
+            self.dirty = true;
+        }
     }
 
     pub(super) fn semantic_scene(&self) -> SemanticScene {
@@ -352,6 +378,7 @@ impl Desktop {
                 let width = 2. * distance * half_width.to_radians().tan();
                 let logical = Self::logical(w);
                 let size = [width, width * logical[1] / logical[0]];
+                let position = Self::above_dock(eye, position, size, logical);
                 let motion = WindowMotion::new(eye, w.position, position)?
                     .with_delay(Duration::from_millis(u64::from(entry.start_ms)));
                 next.push(LayoutUpdate {

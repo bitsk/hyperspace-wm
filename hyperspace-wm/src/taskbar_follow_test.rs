@@ -1621,3 +1621,20 @@ fn interactive_widget_routes_a_captured_release_and_expiry_retires_capture() {
     assert!(!d.has_pointer_capture("controller_ray:left"));
     assert!(socket.recv(0).unwrap().is_none());
 }
+
+#[test]
+fn dock_clearance_includes_window_buttons_for_different_aspects() {
+    use xr_spatial_kit::taskbar;
+    let eye = [0., 1.6, 0.];
+    let dock_top = (taskbar::EYE_TO_CENTER[1] + taskbar::CENTER_SIZE[1] * 0.5)
+        .atan2(taskbar::RADIUS_M + taskbar::CENTER_SIZE[1] * 0.5);
+    for logical in [[800., 600.], [600., 900.], [320., 240.]] {
+        let size = [1.2, 1.2 * logical[1] / logical[0]];
+        let centre = Desktop::above_dock(eye, [0.5, 0.9, -2.], size, logical);
+        let frame = hyperspace_scene::spatial::Frame::new(
+            centre, size, logical, hyperspace_scene::spatial::user_facing(centre, eye),
+        );
+        let p = frame.point([logical[0] * 0.5, logical[1] + 48.], 0.008);
+        assert!(((p[1] - eye[1]).atan2(p[0].hypot(p[2])) - dock_top).to_degrees() >= 3.);
+    }
+}

@@ -259,8 +259,8 @@ impl Canvas {
             None,
         );
     }
-    fn icon(&mut self, rect: [f32; 4], id: &str) -> Result<bool> {
-        if self.symbolic(rect, id, [35. / 255., 48. / 255., 71. / 255., 1.])? {
+    fn icon(&mut self, rect: [f32; 4], id: &str, ink: [f32; 4]) -> Result<bool> {
+        if self.symbolic(rect, id, ink)? {
             return Ok(true);
         }
         if let Some(bitmap) = art::icon(id)? {
@@ -287,7 +287,8 @@ impl Canvas {
                 ]
                 .contains(&id)
             {
-                options.style_sheet = Some("svg {color:#233047} path {fill:currentColor}".into());
+                let [r,g,b,_] = ink.map(|v| (255. * v).round() as u8);
+                options.style_sheet = Some(format!("svg {{color:#{r:02x}{g:02x}{b:02x}}} path {{fill:currentColor}}"));
             }
             let tree = usvg::Tree::from_data(&data, &options)
                 .with_context(|| format!("decode SVG icon {}", path.display()))?;
@@ -452,17 +453,22 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
         canvas
             .pixels
             .fill_path(&path, &paint, sk::FillRule::Winding, canvas.scale, None);
-        if item.rim > 0. {
-            paint.set_color(sk::Color::from_rgba8(255, 255, 255, 40));
+        let protected = item.node.style_id == "protected.panel";
+        let control = item.node.kind == "Button" && item.node.style_id.starts_with("agent.");
+        if item.rim > 0. || protected || control {
+            let [r, g, b, _] = theme.colour("text.primary");
+            paint.set_color(if protected {
+                sk::Color::from_rgba(r, g, b, 0.72).context("protected outline")?
+            } else if control { sk::Color::from_rgba(r,g,b,0.32).context("control outline")? } else { sk::Color::from_rgba8(255, 255, 255, 40) });
             let stroke = sk::Stroke {
-                width: item.rim,
+                width: if protected { 3. } else if control { 1.5 } else { item.rim },
                 ..Default::default()
             };
             canvas
                 .pixels
                 .stroke_path(&path, &paint, &stroke, canvas.scale, None);
         }
-        if item.node.kind == "Slider" {
+        if item.node.kind == "Slider" && item.node.style_id != "agent.slider" {
             let fraction = ((item.node.value - item.node.min)
                 / (item.node.max - item.node.min).max(0.0001))
             .clamp(0., 1.);
@@ -487,15 +493,13 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
     let ink = if node.enabled { primary } else { secondary };
     match node.kind.as_str() {
         "Button" => {
-            let active = ["button.primary", "dock.active", "dock.active-icon"]
-                .contains(&node.style_id.as_str());
             let app_icon = ["dock.app-icon", "dock.active-icon"].contains(&node.style_id.as_str());
             let status_icon = node.style_id == "dock.status-icon";
             let key = node.style_id == "keyboard.key";
             let has_icon = !node.icon_id.is_empty();
-            let icon_size = (h - 8.)
+            let icon_size = (h - if app_icon { 4. } else { 8. })
                 .min(if app_icon {
-                    48.
+                    52.
                 } else if status_icon {
                     36.
                 } else {
@@ -510,7 +514,7 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
             if has_icon
                 && !canvas.icon(
                     [icon_x, y + (h - icon_size) / 2., icon_size, icon_size],
-                    &node.icon_id,
+                    &node.icon_id, ink,
                 )?
             {
                 canvas.text([icon_x, y + (h - 26.) / 2., icon_size, 28.], "◈", ink, 24.);
@@ -520,6 +524,13 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
             } else {
                 10.
             };
+            if matches!(node.style_id.as_str(), "agent.switch-on" | "agent.switch-off") {
+                let on = node.style_id == "agent.switch-on";
+                let colour = if on { "#327fb3" } else { "#617184" };
+                let knob = if on { 27 } else { 10 };
+                canvas.vector([x + w - 55., y + (h-22.)/2., 40., 22.], [40,22],
+                    &format!(r##"<rect x="1" y="1" width="37" height="20" rx="10" fill="{colour}"/><circle cx="{knob}" cy="11" r="7" fill="#f7faff"/>"##))?;
+            }
             if !node.text.is_empty() {
                 canvas.text_token(
                     if key {
@@ -528,7 +539,7 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
                         [x + left, y, (w - left - 8.).max(1.), h]
                     },
                     &node.text,
-                    if active { [1.; 4] } else { ink },
+                    ink,
                     theme,
                     if key { "key" } else { "button" },
                     key,
@@ -591,7 +602,7 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
             canvas.image(rect, image.as_ref());
         }
         "Icon" => {
-            if !canvas.icon(rect, &node.icon_id)? {
+            if !canvas.icon(rect, &node.icon_id, ink)? {
                 canvas.text(rect, "◈", primary, 24.);
             }
         }
