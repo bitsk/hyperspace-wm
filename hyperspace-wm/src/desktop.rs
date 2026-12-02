@@ -115,7 +115,7 @@ impl Peer {
     }
     fn send(&self, session: &str, kind: &str, request: &str, payload: Value) -> Result<()> {
         let packet = self.envelope(session, kind, request, payload);
-        if self.role == Some(Role::CognitiveAgent) || kind == "AetherThemeChanged" {
+        if self.role == Some(Role::CognitiveAgent) || matches!(kind, "AetherThemeChanged" | "AetherColorScheme") {
             self.socket()?.send_nowait(&packet)
         } else {
             self.socket()?.send(&packet, &[])
@@ -285,6 +285,7 @@ pub struct Desktop {
     aether_revision: u64,
     palette_pending: bool,
     scan_controls_appearance: bool,
+    settled_scheme: Option<xr_component_ipc::AetherColorScheme>,
     dim_passthrough: bool,
     aether_restore_serial: u64,
     aether_presets: Vec<AetherPreset>,
@@ -496,6 +497,7 @@ impl Desktop {
             aether_revision: 0,
             palette_pending: false,
             scan_controls_appearance: false,
+            settled_scheme: None,
             dim_passthrough: false,
             aether_restore_serial: 0,
             aether_presets: Vec::new(),
@@ -1040,6 +1042,7 @@ impl Desktop {
                     request,
                     json!(&self.aether_theme),
                 )?;
+                p.send_event(&self.session, "AetherColorScheme", json!(self.settled_scheme))?;
             }
             "GetAetherPresets" => {
                 ensure!(p.role == Some(Role::ShellChrome), "wrong_role");

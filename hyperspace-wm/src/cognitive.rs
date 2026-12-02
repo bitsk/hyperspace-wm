@@ -168,6 +168,12 @@ impl Desktop {
         };
         let dark = theme.color_scheme().map_or(self.dim_passthrough, |s|
             s == xr_component_ipc::AetherColorScheme::Dark);
+        use xr_component_ipc::AetherColorScheme::{Dark, Light};
+        let scheme = Some(if dark { Dark } else { Light });
+        if self.settled_scheme != scheme {
+            self.settled_scheme = scheme;
+            self.broadcast("AetherColorScheme", json!(scheme));
+        }
         let palette = Theme::from_aether(block.glass, block.accent, dark);
         if palette.colours != self.shell_theme.colours {
             self.shell_theme = Arc::new(palette);

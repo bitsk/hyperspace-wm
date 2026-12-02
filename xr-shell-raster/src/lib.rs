@@ -490,7 +490,8 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
     let [x, y, w, h] = rect;
     let primary = theme.colour("text.primary");
     let secondary = theme.colour("text.secondary");
-    let ink = if node.enabled { primary } else { secondary };
+    let ink = if node.style_id == "button.primary" { theme.colour("on_accent") }
+        else if node.enabled { primary } else { secondary };
     match node.kind.as_str() {
         "Button" => {
             let app_icon = ["dock.app-icon", "dock.active-icon"].contains(&node.style_id.as_str());
