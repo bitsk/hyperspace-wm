@@ -123,16 +123,38 @@ impl Desktop {
     }
 
     pub(super) fn publish_aether_theme(&mut self, theme: AetherTheme) {
-        self.broadcast("AetherThemeChanged", json!(&theme));
+        let first = self.aether_theme.is_none();
         self.aether_theme = Some(theme);
-        self.update_shell_palette();
+        self.aether_revision = self.aether_revision.wrapping_add(1);
+        self.palette_pending = true;
+        if first || !self.scan_controls_appearance {
+            self.finish_aether_transition(self.aether_revision);
+        }
         self.semantic_dirty = true;
+    }
+
+    pub fn synchronize_appearance_with_scan(&mut self) {
+        self.scan_controls_appearance = true;
+    }
+
+    pub fn aether_revision(&self) -> u64 {
+        self.aether_revision
+    }
+
+    /// Publish the client appearance once the matching panorama has finished
+    /// blending. A late scan from a superseded transition cannot repaint clients.
+    pub fn finish_aether_transition(&mut self, revision: u64) {
+        if self.palette_pending && revision == self.aether_revision {
+            self.palette_pending = false;
+            self.update_shell_palette();
+            self.broadcast("AetherThemeChanged", json!(&self.aether_theme));
+        }
     }
 
     pub fn set_passthrough_dim(&mut self, dim: bool) {
         if self.dim_passthrough != dim {
             self.dim_passthrough = dim;
-            if matches!(self.aether_theme, Some(AetherTheme::Official { id: AetherPreset::Lingtou })) {
+            if !self.palette_pending && matches!(self.aether_theme, Some(AetherTheme::Official { id: AetherPreset::Lingtou })) {
                 self.update_shell_palette();
             }
         }

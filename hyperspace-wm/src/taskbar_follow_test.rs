@@ -1294,6 +1294,24 @@ fn host_pointer_keeps_capture_and_releases_keys_before_handoff() {
 }
 
 #[test]
+fn only_the_settled_panorama_can_repaint_clients() {
+    let mut d = interaction_desktop();
+    d.synchronize_appearance_with_scan();
+    let theme = |id| AetherTheme::Official { id };
+    d.configure_aether(theme(AetherPreset::Qingkong), &[AetherPreset::Qingkong, AetherPreset::Liuxia, AetherPreset::Xingye], false).unwrap();
+    let initial_palette = d.palette_revision;
+    d.publish_aether_theme(theme(AetherPreset::Liuxia));
+    let superseded = d.aether_revision();
+    d.publish_aether_theme(theme(AetherPreset::Xingye));
+    d.finish_aether_transition(superseded);
+    assert_eq!(d.palette_revision, initial_palette);
+    assert!(d.palette_pending);
+    d.finish_aether_transition(d.aether_revision());
+    assert!(!d.palette_pending);
+    assert_eq!(d.palette_revision, initial_palette + 1);
+}
+
+#[test]
 fn cognitive_layout_staggers_placed_windows_and_undo_restores_the_same_frame_theme() {
     use xr_component_ipc::{CognitivePlacement, CognitivePose};
 
