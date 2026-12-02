@@ -22,6 +22,16 @@ pub(super) struct WidgetSurface {
 }
 
 impl WidgetSurface {
+    /// Mirror an avatar-anchored task gauge into the companion's work ring.
+    pub(super) fn aura_progress(&self) -> Option<f32> {
+        if self.content.anchor != WidgetAnchor::AvatarAura { return None; }
+        self.content.widgets.iter().find_map(|atom| {
+            let WidgetAtom::MetricGauge { binding, min, max, .. } = atom else { return None };
+            let WidgetValue::Number(value) = self.content.data_model.get(binding)? else { return None };
+            (max > min).then(|| ((value - min) / (max - min)).clamp(0., 1.))
+        })
+    }
+
     pub(super) fn outline(&self) -> Value {
         let kinds: Vec<_> = self.content.widgets.iter().map(|widget| {
             // Use the protocol's tagged representation; omit text, bindings and values.

@@ -393,6 +393,8 @@ impl Desktop {
                         .and_then(|id| visible_frame(id).map(|frame| (frame, id)));
                     (state.progress(), target)
                 });
+        let progress = progress.or_else(|| self.peers.values().flat_map(|p| p.widget_surfaces.values())
+            .find_map(|surface| surface.aura_progress()));
         Some(hyperspace_scene::backend::CompanionScene {
             model: self.agent_skin.model(),
             dock: translate(self.root_frame(dock)),
@@ -1525,8 +1527,17 @@ impl Desktop {
                 (distance, frame.normal_at(xy), true, true)
             }
         } else {
-            let hit = self.nearest_ray_pick(local_origin, direction)?;
-            (hit.distance, hit.normal, hit.target.is_some(), false)
+            let hit = self.nearest_ray_pick(local_origin, direction);
+            if let Some(t) = self.agent_ray_distance(local_origin, direction).filter(|t| {
+                !self.physical_approval_pending() && hit.as_ref().is_none_or(|h| *t < h.distance)
+            }) {
+                let a = self.cognitive_avatar?;
+                let n = scale(sub(add(local_origin, scale(direction, t)), a.position), 1. / a.radius_m);
+                (t, n, true, false)
+            } else {
+                let hit = hit?;
+                (hit.distance, hit.normal, hit.target.is_some(), false)
+            }
         };
         if !distance.is_finite() || distance <= 0. {
             return None;
@@ -1735,6 +1746,26 @@ impl Desktop {
         self.ray(origin, direction, phase, source)
     }
 
+    /// Local physical shortcut. The protected gate owns the seat until dismissed.
+    pub fn summon_agent(&mut self) -> Result<()> {
+        if self.focused && self.ui_anchor_ready && !self.physical_approval_pending() {
+            self.window_intent(json!({"intent":"launch","app_id":"org.openkylin.Zhiwei.desktop"}))?;
+        }
+        Ok(())
+    }
+
+    fn agent_ray_distance(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<f32> {
+        let avatar = self.cognitive_avatar?;
+        let offset = sub(avatar.position, origin);
+        let along = dot(offset, direction);
+        let disc = avatar.radius_m.powi(2) - dot(offset, offset) + along * along;
+        (along > 0. && disc >= 0.).then(|| (along - disc.sqrt()).max(0.))
+    }
+
+    pub fn hovered_control(&self, source: &str) -> Option<&(u64, String)> {
+        self.hovers.get(source)
+    }
+
     /// Called by the compositor's action bindings, never from component IPC.
     pub fn ray_controller_select(
         &mut self,
@@ -1750,6 +1781,16 @@ impl Desktop {
                 _ => None,
             };
             return self.trusted_snapshot_controller_hit(target, phase, source);
+        }
+        if phase == "press" && self.trusted_controller_seat {
+            let local = sub(origin, self.ui_offset);
+            if let Some(distance) = self.agent_ray_distance(local, direction) {
+                if self.nearest_ray_pick(local, direction).is_none_or(|hit| distance < hit.distance) {
+                    self.summon_agent()?;
+                    self.application_feedback.insert(source.into(), (Instant::now(), 0.35, 20));
+                    return Ok(());
+                }
+            }
         }
         self.ray(origin, direction, phase, source)
     }
