@@ -1171,6 +1171,49 @@ fn direct_shell_panel_keeps_paint_and_hits_on_the_same_curved_island() {
 }
 
 #[test]
+fn cached_cognitive_panel_repaints_only_on_change_and_leaves_focused_window_direct() {
+    use xr_component_ipc::{CognitiveWidgetSurface, WidgetDelta};
+    let mut d = interaction_desktop();
+    d.use_direct_shell_panels();
+    d.cache_applet_panels = true;
+    d.observe_horizon_head([0., 1.6, 0.], [0., 0., 0., 1.]);
+    d.observe_view_bounds([-50., 50.]).unwrap();
+    let focus=d.focus.clone().unwrap();
+    d.external_windows.insert(focus.clone());
+    let mut own=peer(&d,7, Scene::new([1.;2],[1.;2],[0.;3],"world_locked"));
+    own.role=Some(Role::CognitiveAgent);
+    d.upsert_cognitive_surface(&mut own,serde_json::from_value::<CognitiveWidgetSurface>(json!({
+        "surface_id":"task","material":"lumen.mist_card","size_preset":"compact_pill",
+        "widgets":[{"kind":"status_chip","binding":"progress"}],"data_model":{"progress":"First"}
+    })).unwrap()).unwrap();
+    d.peers.insert(own.id,own);
+    let id="shell-panel:component:7:agent-widget:task";
+    let paint=|d:&mut Desktop|{
+        d.panels(xr_shell_raster::rasterize,false).unwrap();
+        d.prepared_panels().iter().find(|p|p.id==id).unwrap().bgra.clone()
+    };
+    let initial=paint(&mut d);
+    d.changed();
+    assert!(Arc::ptr_eq(&initial,&paint(&mut d)));
+    let geometry=d.panel_poses();
+    assert_eq!(geometry.iter().filter(|g|g.id==id).count(),1);
+    assert!(geometry.iter().any(|g|g.source==hyperspace_scene::SurfaceSource::ImportedBuffer(format!("window:{focus}"))));
+    assert!(!geometry.iter().any(|g|g.id.starts_with("node:7:agent-widget:task:")));
+    let mut own=d.peers.remove(&7).unwrap();
+    d.patch_cognitive_surface(&mut own,serde_json::from_value::<WidgetDelta>(json!({
+        "surface_id":"task","patch":[{"op":"replace","path":"/data_model/progress","value":"Next"}]
+    })).unwrap()).unwrap();
+    d.peers.insert(7,own);
+    assert!(!Arc::ptr_eq(&initial,&paint(&mut d)));
+    let own=d.peers.remove(&7).unwrap();
+    d.disconnect(&own).unwrap();
+    assert!(!d.panel_poses().iter().any(|g|g.id==id));
+    let dir=d.path.parent().unwrap().to_owned();
+    drop(d);
+    std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
 fn host_pointer_keeps_capture_and_releases_keys_before_handoff() {
     let mut d = interaction_desktop();
     let source = HOST_POINTER_SOURCE;

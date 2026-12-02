@@ -246,12 +246,21 @@ impl Desktop {
     }
     pub fn use_direct_shell_panels(&mut self) {
         self.direct_shell_panels = true;
+        self.cache_applet_panels = std::env::var_os("VULTRA_DIRECT_SCENE_BASELINE").as_deref()
+            != Some(std::ffi::OsStr::new("1"));
     }
 
     fn batches_shell_node(&self, peer: &Peer, node: &Node) -> bool {
         self.direct_shell_panels
-            && peer.role == Some(Role::ShellChrome)
-            && matches!(peer.endpoint.as_str(), "dock" | "system_ui")
+            && ((peer.role == Some(Role::ShellChrome)
+                && matches!(peer.endpoint.as_str(), "dock" | "system_ui"))
+                || (self.cache_applet_panels && match peer.role {
+                    Some(Role::SpatialApplet) => peer.endpoint == "xr-settings"
+                        && Self::node_policy(peer, node) == "head_horizon_spawn",
+                    Some(Role::CognitiveAgent) => Self::node_policy(peer, node) == cognitive_widgets::POLICY
+                        && node.style_id != "agent.ghost",
+                    _ => false,
+                }))
             && matches!(
                 node.kind.as_str(),
                 "Card" | "Button" | "Text" | "Icon" | "Slider"
