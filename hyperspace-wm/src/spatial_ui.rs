@@ -254,6 +254,8 @@ impl Desktop {
         self.direct_shell_panels
             && ((peer.role == Some(Role::ShellChrome)
                 && matches!(peer.endpoint.as_str(), "dock" | "system_ui"))
+                || (peer.id == super::trusted_gate::PANEL_OWNER
+                    && peer.role == Some(Role::ProtectedPanelShell))
                 || (self.cache_applet_panels && match peer.role {
                     Some(Role::SpatialApplet) => peer.endpoint == "xr-settings"
                         && Self::node_policy(peer, node) == "head_horizon_spawn",
