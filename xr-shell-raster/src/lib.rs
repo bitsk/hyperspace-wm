@@ -277,6 +277,12 @@ impl Canvas {
         );
     }
     fn icon(&mut self, rect: [f32; 4], id: &str, ink: [f32; 4]) -> Result<bool> {
+        if let Some(hash) = id.strip_prefix("xr-rvab-") {
+            let Some(data) = android_icon(hash)? else { return Ok(false) };
+            let Ok(image) = sk::Pixmap::decode_png(&data) else { return Ok(false) };
+            self.image(rect, image.as_ref());
+            return Ok(true);
+        }
         if self.symbolic(rect, id, ink)? {
             return Ok(true);
         }
@@ -713,6 +719,50 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
         _ => {}
     }
     Ok(())
+}
+
+/// Open every component relative to its verified directory descriptor. An
+/// atomic catalogue replacement or disconnect may retire the icon at any time.
+fn android_icon(hash: &str) -> Result<Option<Vec<u8>>> {
+    use std::{ffi::CString, fs::File, io::{ErrorKind, Read}, os::fd::{AsRawFd, FromRawFd},
+              os::unix::fs::{MetadataExt, OpenOptionsExt}};
+    const LIMIT: u64 = 512 * 1024;
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+        return Ok(None);
+    }
+    let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return Ok(None) };
+    let flags = libc::O_DIRECTORY | libc::O_NOFOLLOW;
+    let mut file = File::options().read(true).custom_flags(flags).open(runtime)?;
+    let uid = unsafe {libc::geteuid()};
+    let filename = format!("{hash}.png");
+    for (name, directory) in [("xr-synapse",true),("android-apps",true),(filename.as_str(),false)] {
+        let meta = file.metadata()?;
+        if meta.uid() != uid || meta.mode() & 0o077 != 0 { return Ok(None); }
+        let name = CString::new(name)?;
+        let fd = unsafe {libc::openat(file.as_raw_fd(),name.as_ptr(),libc::O_RDONLY | libc::O_CLOEXEC |
+            libc::O_NOFOLLOW | libc::O_NONBLOCK | if directory {libc::O_DIRECTORY} else {0})};
+        if fd < 0 {
+            let err=std::io::Error::last_os_error();
+            if err.kind()==ErrorKind::NotFound || matches!(err.raw_os_error(),Some(libc::ELOOP | libc::ENOTDIR)) {
+                return Ok(None);
+            }
+            return Err(err.into());
+        }
+        file=unsafe {File::from_raw_fd(fd)};
+    }
+    let meta=file.metadata()?;
+    if !meta.is_file() || meta.uid()!=uid || meta.mode() & 0o077 != 0 || meta.len()>LIMIT {
+        return Ok(None);
+    }
+    let mut data=Vec::new();
+    file.take(LIMIT+1).read_to_end(&mut data)?;
+    if data.len()<33 || data.len() as u64>LIMIT || &data[..16]!=b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR" {
+        return Ok(None);
+    }
+    if data[16..24].chunks_exact(4).any(|b| !(1..=1024).contains(&u32::from_be_bytes(b.try_into().unwrap()))) {
+        return Ok(None);
+    }
+    Ok(Some(data))
 }
 
 fn icon_path(name: &str) -> Result<Option<std::path::PathBuf>> {

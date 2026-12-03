@@ -891,6 +891,7 @@ dependencies = [
  "anyhow",
  "cosmic-text",
  "hyperspace-scene",
+ "libc",
  "png",
  "resvg",
  "serde",
