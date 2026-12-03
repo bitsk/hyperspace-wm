@@ -607,7 +607,7 @@ impl Desktop {
                     },
                     border: if icon_button {
                         0.16
-                    } else if node.style_id == "keyboard.key" {
+                    } else if matches!(node.style_id.as_str(), "keyboard.key" | "keyboard.active") {
                         0.25
                     } else if node.kind == "SurfaceReference" {
                         0.5
@@ -1355,7 +1355,19 @@ impl Desktop {
     }
     pub fn layout(&self, offset: usize, limit: usize) -> Value {
         let draws = self.draws();
-        let items:Vec<_>=draws.iter().skip(offset).take(limit.min(32)).map(|d|json!({"id":d.id,"position_m":d.frame.position,"right":d.frame.right,"down":d.frame.down,"normal":d.frame.normal(),"size_m":d.frame.size,"logical_size":d.frame.logical,"curve_radius_m":d.frame.curve,"corner_radius_px":d.radius,"rim_width_px":d.rim,"rim_alpha":d.border,"material":d.material,"rim_alpha_top_left":if d.material==1. {0.28}else{d.border},"rim_alpha_bottom_right":if d.material==1. {0.08}else{d.border},"extrusion_depth_m":match d.material as u32 {1=>0.006,2=>0.003,3=>0.002,_=>0.},"shadow_spread_px":if d.material==4. {d.rim}else{0.}})).collect();
+        let items: Vec<_> = draws.iter().skip(offset).take(limit.min(32)).map(|d| {
+            let mut item = json!({"id":d.id,"position_m":d.frame.position,"right":d.frame.right,"down":d.frame.down,"normal":d.frame.normal(),"size_m":d.frame.size,"logical_size":d.frame.logical,"curve_radius_m":d.frame.curve,"corner_radius_px":d.radius,"rim_width_px":d.rim,"rim_alpha":d.border,"material":d.material,"rim_alpha_top_left":if d.material==1. {0.28}else{d.border},"rim_alpha_bottom_right":if d.material==1. {0.08}else{d.border},"extrusion_depth_m":match d.material as u32 {1=>0.006,2=>0.003,3=>0.002,_=>0.},"shadow_spread_px":if d.material==4. {d.rim}else{0.}});
+            if let Source::Node(owner, id) = &d.source {
+                let peer = &self.peers[owner];
+                let node = &peer.nodes[id];
+                if peer.endpoint == "system_ui" && matches!(node.style_id.as_str(), "keyboard.key" | "keyboard.active")
+                    && (node.node_id.starts_with("key-") || node.node_id.starts_with("keyboard-")) {
+                    item["keyboard_legend"] = json!(&node.text);
+                    item["keyboard_active"] = json!(node.style_id == "keyboard.active");
+                }
+            }
+            item
+        }).collect();
         json!({"total":draws.len(),"offset":offset,"items":items})
     }
     fn target(draw: &Draw) -> Option<Target> {

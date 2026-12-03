@@ -470,6 +470,14 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
     let [x, y, width, height] = item.rect;
     if matches!(item.node.kind.as_str(), "Card" | "Button" | "Slider") {
         let mut colour = theme.colour(&item.node.style_id);
+        let key = matches!(item.node.style_id.as_str(), "keyboard.key" | "keyboard.active");
+        if key && (item.hovered || item.pressed) {
+            let tint = theme.colour("accent");
+            let weight = if item.pressed { 0.18 } else { 0.10 };
+            for (channel, toward) in colour[..3].iter_mut().zip(tint) {
+                *channel += (toward - *channel) * weight;
+            }
+        }
         let control_feedback = item.node.kind == "Button"
             && matches!(
                 item.node.style_id.as_str(),
@@ -507,7 +515,13 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
         let control = item.node.kind == "Button" && item.node.style_id.starts_with("agent.");
         if item.rim > 0. || protected || control {
             let [r, g, b, _] = theme.colour("text.primary");
-            paint.set_color(if control_feedback && (item.hovered || item.pressed) {
+            paint.set_color(if key {
+                let token = if item.node.style_id == "keyboard.active" { "on_accent" }
+                    else if item.hovered || item.pressed { "accent" } else { "text.primary" };
+                let [r, g, b, _] = theme.colour(token);
+                let alpha = if item.hovered || item.pressed { 1. } else { 0.42 };
+                sk::Color::from_rgba(r, g, b, alpha).context("keyboard outline")?
+            } else if control_feedback && (item.hovered || item.pressed) {
                 sk::Color::from_rgba(r, g, b, 0.58).context("spatial highlight")?
             } else if protected {
                 sk::Color::from_rgba(r, g, b, 0.72).context("protected outline")?
@@ -555,13 +569,13 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
     let [x, y, w, h] = rect;
     let primary = theme.colour("text.primary");
     let secondary = theme.colour("text.secondary");
-    let ink = if node.style_id == "button.primary" { theme.colour("on_accent") }
+    let ink = if matches!(node.style_id.as_str(), "button.primary" | "keyboard.active") { theme.colour("on_accent") }
         else if node.enabled { primary } else { secondary };
     match node.kind.as_str() {
         "Button" => {
             let app_icon = ["dock.app-icon", "dock.active-icon"].contains(&node.style_id.as_str());
             let status_icon = node.style_id == "dock.status-icon";
-            let key = node.style_id == "keyboard.key";
+            let key = matches!(node.style_id.as_str(), "keyboard.key" | "keyboard.active");
             let has_icon = !node.icon_id.is_empty();
             let icon_size = (h - if app_icon { 4. } else { 8. })
                 .min(if app_icon {
@@ -600,7 +614,7 @@ fn paint_node(canvas: &mut Canvas, node: &Node, rect: [f32; 4], theme: &Theme) -
             if !node.text.is_empty() {
                 canvas.text_token(
                     if key {
-                        [x + 4., y + (h - 31.).max(0.) * 0.30, w - 8., h.min(36.)]
+                        [x + 4., y + (h - 36.).max(0.) * 0.5, w - 8., h.min(36.)]
                     } else {
                         [x + left, y, (w - left - 8.).max(1.), h]
                     },
