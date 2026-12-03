@@ -2618,7 +2618,7 @@ impl Desktop {
         }
         let p = self.peers.get(&id).context("component gone")?;
         let n = p.nodes.get(node).context("target gone")?;
-        if phase == "release" && node == "entry" && n.enabled && p.role == Some(Role::SpatialApplet)
+        if phase == "release" && n.action_id == "entry" && n.enabled && p.role == Some(Role::SpatialApplet)
             && p.endpoint == "xr-zhiwei" && local[0] >= 0. && local[1] >= 0.
             && local[0] <= n.rect[2] && local[1] <= n.rect[3]
         {
@@ -2789,7 +2789,7 @@ impl Desktop {
         if phase == "press" && self.applet_input.is_some() {
             let keep = match &hit {
                 Some((Target::Node(id,node),_)) => self.peers.get(id).is_some_and(|p|
-                    (self.applet_input == Some(*id) && node == "entry")
+                    (self.applet_input == Some(*id) && p.nodes.get(node).is_some_and(|n| n.action_id == "entry"))
                     || (p.endpoint == "system_ui" && p.nodes.get(node).is_some_and(|n| n.parent_id == "keyboard-panel"))),
                 _ => false,
             };
