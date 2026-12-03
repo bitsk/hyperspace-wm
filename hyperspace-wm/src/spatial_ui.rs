@@ -257,7 +257,7 @@ impl Desktop {
                 || (peer.id == super::trusted_gate::PANEL_OWNER
                     && peer.role == Some(Role::ProtectedPanelShell))
                 || (self.cache_applet_panels && match peer.role {
-                    Some(Role::SpatialApplet) => peer.endpoint == "xr-settings"
+                    Some(Role::SpatialApplet) => matches!(peer.endpoint.as_str(), "xr-settings" | "xr-zhiwei")
                         && Self::node_policy(peer, node) == "head_horizon_spawn",
                     Some(Role::CognitiveAgent) => Self::node_policy(peer, node) == cognitive_widgets::POLICY
                         && node.style_id != "agent.ghost",

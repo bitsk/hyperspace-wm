@@ -299,6 +299,7 @@ pub struct Desktop {
     orbit: Option<orbit::Orbit>,
     placement_changed: bool,
     revision: u64,
+    applet_input: Option<u64>,
     focus_epoch: u64,
     pending_focus_acks: VecDeque<(u64, Option<String>)>,
     focus: Option<String>,
@@ -511,6 +512,7 @@ impl Desktop {
             orbit: None,
             placement_changed: false,
             revision: 0,
+            applet_input: None,
             focus_epoch: 0,
             pending_focus_acks: VecDeque::new(),
             focus: None,
@@ -797,7 +799,15 @@ impl Desktop {
         self.publish_semantic_scene()?;
         Ok(())
     }
+    fn end_applet_input(&mut self) -> Result<()> {
+        if self.applet_input.take().is_some() && self.peers.values().any(|p| p.endpoint == "system_ui") {
+            self.to_endpoint("system_ui", "ComponentCommand", json!({"panel":"keyboard","intent":"hide"}))?;
+        }
+        Ok(())
+    }
     fn disconnect(&mut self, p: &Peer) -> Result<()> {
+        if self.applet_input == Some(p.id) { self.end_applet_input()?; }
+        if p.endpoint == "system_ui" { self.applet_input = None; }
         self.cancel_trusted_snapshot_if_owned(p.id);
         self.count("disconnects");
         if self
@@ -1967,7 +1977,16 @@ impl Desktop {
                 ensure!(p.role == Some(Role::ShellChrome), "wrong_role");
                 let mut event = payload.clone();
                 event["kind"] = json!(if kind == "TextCommit" { "text" } else { "key" });
-                self.surface_input_for(p.id, request, event)?;
+                if let Some(target) = self.applet_input {
+                    ensure!(p.endpoint == "system_ui", "applet input belongs to the spatial keyboard");
+                    let peer = self.peers.get(&target).context("focused applet disconnected")?;
+                    event["phase"] = json!("keyboard");
+                    event["target_node_id"] = json!("entry");
+                    ensure!(peer.send_event(&self.session,"InputEvent",event)?, "applet input unavailable");
+                    p.send(&self.session,"InputAccepted",request,json!({}))?;
+                } else {
+                    self.surface_input_for(p.id, request, event)?;
+                }
             }
             "DebugInput" => {
                 ensure!(
@@ -2098,6 +2117,7 @@ impl Desktop {
         Ok(())
     }
     fn set_focus(&mut self, k: Option<String>) -> Result<()> {
+        self.end_applet_input()?;
         if self.focus == k && self.focus_applied {
             return Ok(());
         }
@@ -2598,6 +2618,13 @@ impl Desktop {
         }
         let p = self.peers.get(&id).context("component gone")?;
         let n = p.nodes.get(node).context("target gone")?;
+        if phase == "release" && node == "entry" && n.enabled && p.role == Some(Role::SpatialApplet)
+            && p.endpoint == "xr-zhiwei" && local[0] >= 0. && local[1] >= 0.
+            && local[0] <= n.rect[2] && local[1] <= n.rect[3]
+        {
+            self.to_endpoint("system_ui","ComponentCommand",json!({"panel":"keyboard","intent":"show"}))?;
+            self.applet_input = Some(id);
+        }
         self.event += 1;
         let (capture, interaction) = self
             .captures
@@ -2758,6 +2785,15 @@ impl Desktop {
         }
         if phase == "release" && !self.focus_applied {
             self.pending_pointer = None;
+        }
+        if phase == "press" && self.applet_input.is_some() {
+            let keep = match &hit {
+                Some((Target::Node(id,node),_)) => self.peers.get(id).is_some_and(|p|
+                    (self.applet_input == Some(*id) && node == "entry")
+                    || (p.endpoint == "system_ui" && p.nodes.get(node).is_some_and(|n| n.parent_id == "keyboard-panel"))),
+                _ => false,
+            };
+            if !keep { self.end_applet_input()?; }
         }
         if phase == "press" {
             ensure!(
