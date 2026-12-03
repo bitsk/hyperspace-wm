@@ -154,9 +154,11 @@ impl Desktop {
         let Some((p, n)) = self.managed_panel(key) else {
             return Ok(false);
         };
-        p.send_event(
+        // A managed root opts its owner into the close event, including spatial applets.
+        p.send(
             &self.session,
             "ComponentCommand",
+            "",
             json!({"endpoint":p.endpoint,"panel":Self::panel_command(n),"intent":"hide"}),
         )?;
         Ok(true)
@@ -607,6 +609,8 @@ impl Desktop {
                     },
                     border: if icon_button {
                         0.16
+                    } else if matches!(node.style_id.as_str(), "button.secondary" | "dock.pill") {
+                        0.42
                     } else if matches!(node.style_id.as_str(), "keyboard.key" | "keyboard.active") {
                         0.25
                     } else if node.kind == "SurfaceReference" {
@@ -687,7 +691,7 @@ impl Desktop {
         }
         for k in self.companion_keys() {
             let expanded =
-                self.focus.as_deref() == Some(&k) || self.expanded_orb.as_deref() == Some(&k);
+                self.focus.as_deref() == Some(&k) || self.expanded_orbs.values().any(|key| key == &k);
             for (kind, source) in [
                 ("grab", Source::Grab(k.clone())),
                 ("orb", Source::Orb(k.clone())),
@@ -1302,7 +1306,7 @@ impl Desktop {
                 for kind in ["grab", "orb", "close", "minimize", "curve"] {
                     if !["grab", "orb"].contains(&kind)
                         && self.focus.as_ref() != Some(&key)
-                        && self.expanded_orb.as_ref() != Some(&key)
+                        && !self.expanded_orbs.values().any(|panel| panel == &key)
                     {
                         continue;
                     }
@@ -2005,15 +2009,15 @@ impl Desktop {
             }
         }
         if phase == "hover" {
-            if let Some(k) = self.expanded_orb.clone() {
-                let within = self.companion_frame(&k, "orb").is_some_and(|f| {
+            if let Some(k) = self.expanded_orbs.get(source) {
+                let within = self.companion_frame(k, "orb").is_some_and(|f| {
                     let region = f.rect([-124., -6., 156., 40.], 0.);
                     region
                         .project(origin, direction)
                         .is_some_and(|(xy, _)| region.inside(xy))
                 });
                 if !within {
-                    self.expanded_orb = None;
+                    self.expanded_orbs.remove(source);
                     self.dirty = true;
                 }
             }

@@ -734,6 +734,8 @@ fn keyboard_uses_window_controls_and_curved_ray_geometry() {
 
     let orb = handle(&d, "orb");
     d.ray(origin, direction(orb), "hover", left).unwrap();
+    // The resting hand outside the panel must leave the other hand’s menu usable.
+    d.ray(origin, [0., 1., 0.], "hover", right).unwrap();
     let curve = handle(&d, "curve");
     for _ in 0..2 {
         let previously_curved = panel(&d).curve > 0.;

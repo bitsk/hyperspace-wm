@@ -470,8 +470,9 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
     let [x, y, width, height] = item.rect;
     if matches!(item.node.kind.as_str(), "Card" | "Button" | "Slider") {
         let mut colour = theme.colour(&item.node.style_id);
+        let secondary = matches!(item.node.style_id.as_str(), "button.secondary" | "dock.pill" | "tile.surface");
         let key = matches!(item.node.style_id.as_str(), "keyboard.key" | "keyboard.active");
-        if key && (item.hovered || item.pressed) {
+        if (key || secondary) && (item.hovered || item.pressed) {
             let tint = theme.colour("accent");
             let weight = if item.pressed { 0.18 } else { 0.10 };
             for (channel, toward) in colour[..3].iter_mut().zip(tint) {
@@ -513,9 +514,9 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
             .fill_path(&path, &paint, sk::FillRule::Winding, canvas.scale, None);
         let protected = item.node.style_id == "protected.panel";
         let control = item.node.kind == "Button" && item.node.style_id.starts_with("agent.");
-        if item.rim > 0. || protected || control {
+        if item.rim > 0. || protected || control || secondary {
             let [r, g, b, _] = theme.colour("text.primary");
-            paint.set_color(if key {
+            paint.set_color(if key || secondary {
                 let token = if item.node.style_id == "keyboard.active" { "on_accent" }
                     else if item.hovered || item.pressed { "accent" } else { "text.primary" };
                 let [r, g, b, _] = theme.colour(token);
@@ -527,7 +528,7 @@ fn paint_panel_node(canvas: &mut Canvas, item: &ShellPanelNode<'_>, theme: &Them
                 sk::Color::from_rgba(r, g, b, 0.72).context("protected outline")?
             } else if control { sk::Color::from_rgba(r,g,b,0.32).context("control outline")? } else { sk::Color::from_rgba8(255, 255, 255, 40) });
             let stroke = sk::Stroke {
-                width: if control_feedback && item.hovered {
+                width: if secondary { 1. } else if control_feedback && item.hovered {
                     2.
                 } else if protected {
                     3.

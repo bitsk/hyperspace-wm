@@ -349,7 +349,7 @@ pub struct Desktop {
     cognitive_avatar: Option<xr_agent_avatar::Presentation>,
     cognitive_gaze: Option<[f32; 3]>,
     lifts: BTreeMap<(u64, String), f32>,
-    expanded_orb: Option<String>,
+    expanded_orbs: BTreeMap<String, String>,
     companion_hovers: BTreeMap<String, String>,
     companion_lifts: BTreeMap<String, f32>,
     agent_skin: xr_agent_avatar::Skin,
@@ -566,7 +566,7 @@ impl Desktop {
             cognitive_avatar: None,
             cognitive_gaze: None,
             lifts: BTreeMap::new(),
-            expanded_orb: None,
+            expanded_orbs: BTreeMap::new(),
             companion_hovers: BTreeMap::new(),
             companion_lifts: BTreeMap::new(),
             agent_skin: xr_agent_avatar::Skin::default(),
@@ -1396,16 +1396,11 @@ impl Desktop {
                         self.count("cancellations");
                     }
                 }
-                if self
-                    .expanded_orb
-                    .as_deref()
-                    .and_then(Self::panel_key)
-                    .is_some_and(|(id, panel)| {
+                self.expanded_orbs.retain(|_, key| {
+                    !Self::panel_key(key).is_some_and(|(id, panel)| {
                         id == p.id && nodes.get(panel).and_then(Self::panel_command).is_none()
                     })
-                {
-                    self.expanded_orb = None;
-                }
+                });
                 p.nodes = nodes;
                 p.spawn_frames.retain(|id, _| {
                     p.nodes.get(id).is_some_and(|n| {
@@ -2434,6 +2429,7 @@ impl Desktop {
         self.cancel_source(source, reason);
         self.last_clicks.remove(source);
         self.dirty |= self.hovers.remove(source).is_some();
+        self.dirty |= self.expanded_orbs.remove(source).is_some();
         self.dirty |= self.companion_hovers.remove(source).is_some();
     }
     pub fn overlay_session(&self) -> Option<u64> {
@@ -2536,6 +2532,8 @@ impl Desktop {
         }
         self.dirty |= !self.hovers.is_empty() || !self.companion_hovers.is_empty();
         self.hovers.clear();
+        self.dirty |= !self.expanded_orbs.is_empty();
+        self.expanded_orbs.clear();
         self.companion_hovers.clear();
         self.last_aim = [None; 3];
         self.semantic_dirty |= !self.semantic_rays.is_empty();
@@ -2996,9 +2994,9 @@ impl Desktop {
                 }
                 Target::Orb(k) => {
                     if (phase == "hover" || phase == "press")
-                        && self.expanded_orb.as_ref() != Some(&k)
+                        && self.expanded_orbs.get(source) != Some(&k)
                     {
-                        self.expanded_orb = Some(k);
+                        self.expanded_orbs.insert(source.to_owned(), k);
                         self.dirty = true;
                     }
                 }
