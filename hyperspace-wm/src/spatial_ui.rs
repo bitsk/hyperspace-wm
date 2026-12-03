@@ -253,7 +253,7 @@ impl Desktop {
     fn batches_shell_node(&self, peer: &Peer, node: &Node) -> bool {
         self.direct_shell_panels
             && ((peer.role == Some(Role::ShellChrome)
-                && matches!(peer.endpoint.as_str(), "dock" | "system_ui"))
+                && (peer.id == IMMERSIVE_MENU || matches!(peer.endpoint.as_str(), "dock" | "system_ui")))
                 || (peer.id == super::trusted_gate::PANEL_OWNER
                     && peer.role == Some(Role::ProtectedPanelShell))
                 || (self.cache_applet_panels && match peer.role {
@@ -376,6 +376,7 @@ impl Desktop {
     }
 
     pub fn companion_scene(&self) -> Option<hyperspace_scene::backend::CompanionScene<'_>> {
+        if self.opaque_session.is_some() { return None; }
         let dock = self.peers.values().find(|peer| {
             peer.endpoint == "dock"
                 && peer.role == Some(Role::ShellChrome)
@@ -526,7 +527,13 @@ impl Desktop {
     fn draws(&self) -> Vec<Draw> {
         let mut out = Vec::new();
         for p in self.peers.values() {
+            if self.opaque_session.is_some() && !(p.id == super::trusted_gate::PANEL_OWNER && self.physical_approval_pending()) && !(self.immersive_overlay &&
+                (p.id == IMMERSIVE_MENU && !self.immersive_controls || self.immersive_controls && p.endpoint == "system_ui")) {
+                continue;
+            }
             for node in self.ordered_nodes(p) {
+                if self.opaque_session.is_some() && p.endpoint == "system_ui" &&
+                    Self::node_policy(p,node) != "head_horizon_spawn" { continue; }
                 let Some(frame) = self.node_frame(p, node) else {
                     continue;
                 };
@@ -629,6 +636,7 @@ impl Desktop {
                 });
             }
         }
+        if self.opaque_session.is_some() { return out; }
         for (k, w) in self.windows.iter().filter(|(_, w)| self.visible_window(w)) {
             let Some(frame) = self.window_frame(k, 0) else {
                 continue;
@@ -802,7 +810,7 @@ impl Desktop {
             | Source::Curve(_)
             | Source::Resize(_, _) => return SurfaceSource::PanelRaster,
         };
-        if self.external_windows.contains(key) {
+        if self.external_windows.contains_key(key) {
             SurfaceSource::ImportedBuffer(format!("window:{key}"))
         } else {
             SurfaceSource::PanelRaster
@@ -1810,6 +1818,7 @@ impl Desktop {
     }
 
     fn agent_ray_distance(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<f32> {
+        if self.opaque_session.is_some() { return None; }
         let avatar = self.cognitive_avatar?;
         let offset = sub(avatar.position, origin);
         let along = dot(offset, direction);

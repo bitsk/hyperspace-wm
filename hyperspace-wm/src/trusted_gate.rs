@@ -214,7 +214,6 @@ impl Desktop {
     }
 
     fn protected_panel(&self, heading: &str, target: &str, destination: &str) -> Result<Peer> {
-        let (eye, orientation) = self.horizon_head.context("binocular pose unavailable")?;
         let angular_width = self
             .cognitive_fov()
             .context("display aperture unavailable")?;
@@ -269,12 +268,17 @@ impl Desktop {
             )
             .parent(PANEL),
         ];
+        self.local_panel(PANEL_OWNER, Role::ProtectedPanelShell, nodes)
+    }
+
+    pub(super) fn local_panel(&self, id: u64, role: Role, nodes: impl IntoIterator<Item = Widget>) -> Result<Peer> {
+        let head = self.horizon_head.context("binocular pose unavailable")?;
         let mut panel = Peer {
             socket: None,
-            id: PANEL_OWNER,
+            id,
             generation: self.session.clone(),
-            endpoint: Role::ProtectedPanelShell.name().into(),
-            role: Some(Role::ProtectedPanelShell),
+            endpoint: role.name().into(),
+            role: Some(role),
             capabilities: Vec::new(),
             revision: 0,
             widget_surfaces: BTreeMap::new(),
@@ -287,7 +291,7 @@ impl Desktop {
             let node: Node = serde_json::from_value(widget.upsert())?;
             panel.nodes.insert(node.node_id.clone(), node);
         }
-        Self::freeze_spawn_frames(&mut panel, (eye, orientation));
+        Self::freeze_spawn_frames(&mut panel, head);
         Ok(panel)
     }
 
@@ -410,7 +414,7 @@ impl Desktop {
             "snapshot target is not visible"
         );
         ensure!(
-            !self.external_windows.contains(key),
+            !self.external_windows.contains_key(key),
             "the active DMA-BUF backend does not expose an authorized readback provider"
         );
         ensure!(

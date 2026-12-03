@@ -1067,7 +1067,7 @@ fn superseded_focus_acknowledgement_never_applies_to_the_new_owner() {
 fn scene_keeps_imported_buffers_out_of_the_raster_panel_cache() {
     use hyperspace_scene::SurfaceSource;
     let mut d = interaction_desktop();
-    d.external_windows.insert("test:1".into());
+    d.external_windows.insert("test:1".into(), u32::from_le_bytes(*b"XR24"));
     let geometry = d.panel_poses();
     let source = |id: &str| &geometry.iter().find(|s| s.id == id).unwrap().source;
     assert_eq!(
@@ -1199,7 +1199,7 @@ fn cached_cognitive_panel_repaints_only_on_change_and_leaves_focused_window_dire
     d.observe_horizon_head([0., 1.6, 0.], [0., 0., 0., 1.]);
     d.observe_view_bounds([-50., 50.]).unwrap();
     let focus=d.focus.clone().unwrap();
-    d.external_windows.insert(focus.clone());
+    d.external_windows.insert(focus.clone(), u32::from_le_bytes(*b"XR24"));
     let mut own=peer(&d,7, Scene::new([1.;2],[1.;2],[0.;3],"world_locked"));
     own.role=Some(Role::CognitiveAgent);
     d.upsert_cognitive_surface(&mut own,serde_json::from_value::<CognitiveWidgetSurface>(json!({
@@ -1694,4 +1694,32 @@ fn newly_mapped_wide_window_is_visible_from_the_current_heading() {
         }));
         placed.push(Frame::new(position, size, logical, user_facing(position, eye)));
     }
+}
+
+#[test]
+fn immersive_menu_owns_visible_hits_until_the_session_exits() {
+    let mut desktop = interaction_desktop();
+    desktop.use_direct_shell_panels();
+    let eye = [0., 1.5, 0.];
+    let desktop_geometry = desktop.panel_poses();
+    assert!(!desktop_geometry.is_empty());
+
+    desktop.set_opaque_session(Some(17));
+    assert!(desktop.panel_poses().is_empty());
+    assert!(desktop.pointer_target("virtual:right", eye, [0., 0., -1.]).is_none());
+    assert!(desktop.toggle_immersive_menu().unwrap());
+    desktop.tick().unwrap();
+    assert_eq!(desktop.overlay_session(), Some(17));
+    let peer = &desktop.peers[&IMMERSIVE_MENU];
+    let button = desktop.node_frame(peer, &peer.nodes["exit-immersive"]).unwrap();
+    let delta = sub(button.position, eye);
+    let ray = scale(delta, dot(delta, delta).sqrt().recip());
+    for phase in ["press", "release"] {
+        desktop.replay_ray(eye, ray, phase, "virtual:right").unwrap();
+    }
+    assert_eq!(desktop.exit_session.take(), Some(17));
+    assert!(desktop.toggle_immersive_menu().unwrap());
+    assert!(desktop.panel_poses().is_empty());
+    desktop.set_opaque_session(None);
+    assert!(desktop.panel_poses() == desktop_geometry);
 }

@@ -257,7 +257,13 @@ impl SpatialUndoStack {
     }
 }
 
+const IMMERSIVE_MENU: u64 = u64::MAX;
+
 pub struct Desktop {
+    opaque_session: Option<u64>,
+    immersive_overlay: bool,
+    immersive_controls: bool,
+    pub exit_session: Option<u64>,
     trusted_snapshot: Option<trusted_gate::Pending>,
     last_seat_notice: Option<Instant>,
     synapse_channel: Option<SeqPacket>,
@@ -266,7 +272,7 @@ pub struct Desktop {
     dmabuf_feedback: Option<DmabufFeedback>,
     dmabuf_imports: Vec<(String, DmabufImage)>,
     dmabuf_updates: Vec<(String, Option<DmabufFrame>)>,
-    external_windows: BTreeSet<String>,
+    external_windows: BTreeMap<String, u32>,
     listener: SeqPacket,
     active_peer: Option<(u64, String, Value, Vec<String>)>,
     outbox: RefCell<Vec<(u64, String, Value)>>,
@@ -479,7 +485,7 @@ impl Desktop {
             dmabuf_feedback: None,
             dmabuf_imports: Vec::new(),
             dmabuf_updates: Vec::new(),
-            external_windows: BTreeSet::new(),
+            external_windows: BTreeMap::new(),
             listener,
             active_peer: None,
             outbox: RefCell::new(Vec::new()),
@@ -547,6 +553,10 @@ impl Desktop {
             pointer_ray: None,
             host_pointer_visible: false,
             host_keys: BTreeSet::new(),
+            opaque_session: None,
+            immersive_overlay: false,
+            immersive_controls: false,
+            exit_session: None,
             focused: false,
             taskbar_follow: Default::default(),
             ui_offset: [0.; 3],
@@ -595,6 +605,7 @@ impl Desktop {
                 v["curved"] = json!(w.curved);
                 v["focused"] = json!(self.focus.as_ref() == Some(k));
                 v["position_m"] = json!(w.position);
+                v["dmabuf_fourcc"] = json!(self.external_windows.get(k));
                 v["rotation_degrees"] = json!(w.rotation);
                 v["size_m"] = json!(w.size);
                 v["last_frame_id"] = json!(w.frame.to_string());
@@ -607,7 +618,7 @@ impl Desktop {
                 components.push(component.clone());
             }
         }
-        json!({"spatial_fast_path":self.spatial_fast_path,"controller_visuals":self.controller_visuals,"state_revision":self.revision.to_string(),"windows":windows,"components":components,"active_workspace":self.workspace,"focus_epoch":self.focus_epoch.to_string(),"focus":self.focus,"focus_applied":self.focus_applied,"system":self.system,"clipboard":self.clipboard_summary(),"stats":self.stats,"taskbar_mode":self.taskbar_follow.mode(),"taskbar_follow":self.taskbar_follow,"taskbar_capture_frozen":self.taskbar_captured(),"pointer_captures":self.captures.keys().collect::<Vec<_>>(),"pointer_hovers":self.hovers})
+        json!({"opaque_session":self.opaque_session,"system_overlay":self.overlay_session().is_some(),"spatial_fast_path":self.spatial_fast_path,"controller_visuals":self.controller_visuals,"state_revision":self.revision.to_string(),"windows":windows,"components":components,"active_workspace":self.workspace,"focus_epoch":self.focus_epoch.to_string(),"focus":self.focus,"focus_applied":self.focus_applied,"system":self.system,"clipboard":self.clipboard_summary(),"stats":self.stats,"taskbar_mode":self.taskbar_follow.mode(),"taskbar_follow":self.taskbar_follow,"taskbar_capture_frozen":self.taskbar_captured(),"pointer_captures":self.captures.keys().collect::<Vec<_>>(),"pointer_hovers":self.hovers})
     }
     fn clipboard_summary(&self) -> Value {
         if self.clipboard.is_null() {
@@ -715,11 +726,8 @@ impl Desktop {
             self.count("connections");
         }
 
-        let ids: Vec<_> = self.peers.keys().copied().collect();
+        let ids: Vec<_> = self.peers.values().filter(|p| p.socket.is_some()).map(|p| p.id).collect();
         for id in ids {
-            if id == trusted_gate::PANEL_OWNER {
-                continue;
-            }
             let Some(mut peer) = self.peers.remove(&id) else {
                 continue;
             };
@@ -1560,7 +1568,7 @@ impl Desktop {
                 window.size[1] = window.size[0] * window.height as f32 / window.width as f32;
                 window.frame = frame;
                 window.last_submission = frame;
-                if self.external_windows.insert(k.to_owned()) {
+                if self.external_windows.insert(k.to_owned(), buffer.image.fourcc).is_none() {
                     window.pixels = Arc::default();
                     self.pending_damage.remove(&k);
                 }
@@ -1660,7 +1668,7 @@ impl Desktop {
                     }
                     let full = [0, 0, width_px, height_px];
                     let initialized = w.frame != 0
-                        && !self.external_windows.contains(&k)
+                        && !self.external_windows.contains_key(&k)
                         && (w.width, w.height, w.opaque) == (width_px, height_px, opaque);
                     ensure!(
                         initialized || regions.as_slice() == [full],
@@ -1724,7 +1732,7 @@ impl Desktop {
                 let Some(bytes) = bytes else {
                     return Ok(());
                 };
-                if self.external_windows.remove(&k) {
+                if self.external_windows.remove(&k).is_some() {
                     self.dmabuf_updates.push((format!("window:{k}"), None));
                     self.dirty = true;
                 }
@@ -2017,7 +2025,7 @@ impl Desktop {
         Ok(())
     }
     fn remove_window(&mut self, k: &str) -> Result<()> {
-        if self.external_windows.remove(k) {
+        if self.external_windows.remove(k).is_some() {
             self.dmabuf_updates.push((format!("window:{k}"), None));
         }
         self.pending_damage.remove(k);
@@ -2428,6 +2436,45 @@ impl Desktop {
         self.dirty |= self.hovers.remove(source).is_some();
         self.dirty |= self.companion_hovers.remove(source).is_some();
     }
+    pub fn overlay_session(&self) -> Option<u64> {
+        self.opaque_session.filter(|_| self.immersive_overlay || self.physical_approval_pending())
+    }
+
+    pub fn set_opaque_session(&mut self, session: Option<u64>) {
+        if self.opaque_session != session {
+            self.cancel("immersive session changed");
+            self.opaque_session = session;
+            self.immersive_overlay = false;
+            self.immersive_controls = false;
+            self.peers.remove(&IMMERSIVE_MENU);
+            self.changed();
+        }
+    }
+
+    pub fn toggle_immersive_menu(&mut self) -> Result<bool> {
+        if self.opaque_session.is_none() { return Ok(false); }
+        if !self.immersive_overlay && self.horizon_head.is_none() { return Ok(true); }
+        self.cancel("immersive menu");
+        if self.immersive_overlay {
+            self.peers.remove(&IMMERSIVE_MENU);
+        } else {
+            use xr_spatial_kit::Widget;
+            let group = "immersive-menu";
+            let widgets = [
+                Widget::horizon_panel(group,[520.,104.],[0.52,0.104],0.,-5.,1.0),
+                Widget::card("menu-background",[0.,0.,520.,104.],"panel.background").parent(group),
+                Widget::button("exit-immersive",[20.,24.,232.,56.],"退出沉浸应用","exit","button.secondary").parent(group),
+                Widget::button("menu-control",[268.,24.,232.,56.],"控制中心","control","button.primary").parent(group),
+            ];
+            let panel = self.local_panel(IMMERSIVE_MENU, Role::ShellChrome, widgets)?;
+            self.peers.insert(IMMERSIVE_MENU, panel);
+        }
+        self.immersive_controls = false;
+        self.immersive_overlay = !self.immersive_overlay;
+        self.changed();
+        Ok(true)
+    }
+
     /// Controller back releases any capture before forwarding an Escape tap.
     pub fn controller_back(&mut self) -> Result<()> {
         ensure!(self.focused, "XR session not focused");
@@ -2613,6 +2660,22 @@ impl Desktop {
         local: [f32; 2],
         source: &str,
     ) -> Result<()> {
+        if id == IMMERSIVE_MENU {
+            if phase == "release" && self.immersive_overlay && self.captures.contains_key(source)
+                && self.peers[&id].nodes.get(node).is_some_and(|n|
+                    local[0] >= 0. && local[1] >= 0. && local[0] <= n.rect[2] && local[1] <= n.rect[3]) {
+                match node {
+                    "exit-immersive" => self.exit_session = self.opaque_session,
+                    "menu-control" => {
+                        self.to_endpoint("system_ui","ComponentCommand",json!({"panel":"control","intent":"show"}))?;
+                        self.immersive_controls = true;
+                        self.changed();
+                    }
+                    _ => {}
+                }
+            }
+            return Ok(());
+        }
         if self.peers.get(&id).is_some_and(|p| p.role == Some(Role::CognitiveAgent)) {
             return self.emit_cognitive_action(id, node, phase, local, source);
         }
@@ -2871,7 +2934,14 @@ impl Desktop {
         }
         let projected = hit.is_some();
         let target = if let Some(c) = self.captures.get(source) {
-            let xy = hit.as_ref().map(|(_, xy)| *xy).unwrap_or([-1., -1.]);
+            let xy = hit.as_ref().and_then(|(target, xy)| {
+                if let Target::Node(IMMERSIVE_MENU, pressed) = &c.target {
+                    if !matches!(target, Target::Node(IMMERSIVE_MENU, released) if released == pressed) {
+                        return None;
+                    }
+                }
+                Some(*xy)
+            }).unwrap_or([-1., -1.]);
             Some((c.target.clone(), xy))
         } else {
             hit
