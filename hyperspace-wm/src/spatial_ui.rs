@@ -41,6 +41,12 @@ struct ShellPanel<'a> {
     nodes: Vec<ShellPanelNode<'a>>,
 }
 
+impl ShellPanel<'_> {
+    fn selection_id(&self, selected: &ShellPanelNode<'_>) -> String {
+        format!("aether-selection:{}:{}", self.id, selected.node.node_id)
+    }
+}
+
 fn raster_size(draw: &Draw) -> (u32, u32) {
     if matches!(draw.source, Source::Shadow(_)) {
         return (1, 1);
@@ -926,11 +932,12 @@ impl Desktop {
         let mut updates = Vec::new();
         for shell in self.shell_panels(&draws) {
             if let Some(selected) = self.selected_cover(&shell) {
-                let cache_id = "aether-cover-outline";
                 let logical = [selected.rect[2], selected.rect[3]].map(|v| v.round() as u32);
                 let [width, height] = logical.map(|v| v * 2);
+                let cache_id =
+                    format!("aether-cover-outline:{width}x{height}:{}", theme.radius("cover"));
                 let pixels = if let Some((_, cached)) =
-                    self.raster_cache.get(cache_id).and_then(|e| e.front())
+                    self.raster_cache.get(&cache_id).and_then(|e| e.front())
                 {
                     Arc::clone(cached)
                 } else {
@@ -940,12 +947,12 @@ impl Desktop {
                         [width, height],
                         theme,
                     )?));
-                    updates.push((cache_id.into(), Value::Null, Arc::clone(&pixels)));
+                    updates.push((cache_id.clone(), Value::Null, Arc::clone(&pixels)));
                     pixels
                 };
-                live.insert(cache_id.into());
+                live.insert(cache_id);
                 panels.push(Panel {
-                    id: format!("aether-selection:{}", selected.node.node_id),
+                    id: shell.selection_id(selected),
                     width,
                     height,
                     bgra: pixels,
@@ -1160,7 +1167,7 @@ impl Desktop {
                 let frame = shell.frame.curved_rect(selected.rect, 0.002);
                 geometry.push(Geometry {
                     source: SurfaceSource::PanelRaster,
-                    id: format!("aether-selection:{}", selected.node.node_id),
+                    id: shell.selection_id(selected),
                     frame, radius: 0., rim: 0., border: 0., material: 0.,
                     anchor: shell.frame.position, group: shell.id.clone(), layer: 0.002,
                     tint: theme.colour("accent"), controls: [0.; 4],

@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen8) unstable; urgency=medium
+
+  * Keep independent theme selection textures for concurrently visible panels.
+
+ -- bits <bigbits@hackx.cc>  Thu, 03 Dec 2026 22:50:35 +0800
+
 hyperspace-wm (1.0.0~lumen7) unstable; urgency=medium
 
   * Deliver managed panel close to its owner and outline secondary controls.

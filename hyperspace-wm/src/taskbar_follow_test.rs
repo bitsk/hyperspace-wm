@@ -1725,3 +1725,82 @@ fn immersive_menu_owns_visible_hits_until_the_session_exits() {
     desktop.set_opaque_session(None);
     assert!(desktop.panel_poses() == desktop_geometry);
 }
+
+#[test]
+fn simultaneous_theme_pickers_keep_distinct_selection_tiles() {
+    use xr_component_ipc::{AetherPreset, AetherTheme};
+    // Exercise the WM cache without requiring the installed environment artwork.
+    fn raster(
+        _: hyperspace_scene::Tile<'_>,
+        _: [u32; 2],
+        [w, h]: [u32; 2],
+        _: &Theme,
+    ) -> Result<Vec<u8>> {
+        Ok(vec![0; (w * h * 4) as usize])
+    }
+    let mut desktop = interaction_desktop();
+    desktop.use_direct_shell_panels();
+    desktop
+        .configure_aether(
+            AetherTheme::Official {
+                id: AetherPreset::Qingkong,
+            },
+            &AetherPreset::ALL,
+            true,
+        )
+        .unwrap();
+    for (id, group, width, height) in [
+        (4, "control-space", 147., 86.),
+        (5, "settings-panel", 134., 88.),
+    ] {
+        let mut scene = Scene::new([720., 420.], [0.72, 0.42], [0., 1.5, -1.5], "world_locked");
+        scene.push(Widget::horizon_panel(
+            group,
+            [720., 420.],
+            [0.72, 0.42],
+            0.,
+            0.,
+            1.5,
+        ));
+        xr_spatial_kit::controls::cover(
+            &mut scene,
+            group,
+            [0., 0., width, height],
+            "qingkong",
+            "晴空",
+            true,
+            true,
+        );
+        let mut owner = peer(&desktop, id, scene);
+        if id == 5 {
+            owner.endpoint = "xr-settings".into();
+            owner.role = Some(Role::SpatialApplet);
+        }
+        Desktop::freeze_spawn_frames(&mut owner, desktop.horizon_head.unwrap());
+        desktop.peers.insert(id, owner);
+        desktop.changed();
+        desktop.panels(raster, false).unwrap();
+    }
+    for _ in 0..2 {
+        let geometry = desktop.panel_poses();
+        let ids: BTreeSet<_> = geometry
+            .iter()
+            .filter(|g| g.id.starts_with("aether-selection:"))
+            .map(|g| g.id.as_str())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        let panels = desktop.prepared_panels();
+        for id in ids {
+            let panel = panels.iter().find(|p| p.id == id).unwrap();
+            assert_eq!(
+                panel.bgra.read().len(),
+                (panel.width * panel.height * 4) as usize
+            );
+        }
+        desktop.changed();
+        desktop.panels(raster, false).unwrap();
+    }
+    let dir = desktop.path.parent().unwrap().to_owned();
+    drop(desktop);
+    std::fs::remove_dir(dir).unwrap();
+}

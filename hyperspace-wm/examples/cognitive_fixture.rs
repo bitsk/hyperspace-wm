@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         wm.observe_horizon_head(eye, orientation);
         wm.animate(0.005);
         if let Some((panels, _)) = wm.panels(xr_shell_raster::rasterize, false)? {
-            for panel in panels.iter().filter(|p| p.id.ends_with(":control-space")) {
+            for panel in panels.iter().filter(|p| p.id.starts_with("shell-panel:") && p.id.ends_with(":control-space")) {
                 if selection_panel.as_ref().is_none_or(|old| !std::sync::Arc::ptr_eq(old, &panel.bgra)) {
                     selection_panel = Some(std::sync::Arc::clone(&panel.bgra));
                     selection_raster_changes += 1;
