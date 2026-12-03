@@ -294,6 +294,7 @@ pub struct Desktop {
     settled_scheme: Option<xr_component_ipc::AetherColorScheme>,
     dim_passthrough: bool,
     aether_restore_serial: u64,
+    device_profile: Option<Value>,
     aether_presets: Vec<AetherPreset>,
     aether_generated: bool,
     semantic_subscribers: BTreeSet<u64>,
@@ -401,6 +402,11 @@ fn monotonic() -> u64 {
     (ts.tv_sec as u64) * 1_000_000_000 + ts.tv_nsec as u64
 }
 impl Desktop {
+    pub fn publish_device_profile(&mut self, profile: Value) {
+        self.broadcast("DeviceCapabilityProfile", profile.clone());
+        self.device_profile = Some(profile);
+    }
+
     pub fn set_dmabuf_feedback(&mut self, feedback: Option<DmabufFeedback>) {
         self.dmabuf_feedback = feedback;
     }
@@ -507,6 +513,7 @@ impl Desktop {
             settled_scheme: None,
             dim_passthrough: false,
             aether_restore_serial: 0,
+            device_profile: None,
             aether_presets: Vec::new(),
             aether_generated: false,
             semantic_subscribers: BTreeSet::new(),
@@ -960,7 +967,7 @@ impl Desktop {
                 root.position = [0.9, 1.6, -1.8];
             }
             p.root = root;
-            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","aether_selection_geometry":self.direct_shell_panels,"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
+            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","device_capability_profile":self.device_profile,"aether_selection_geometry":self.direct_shell_panels,"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
             println!("XR_COMPONENT_CONNECTED id={} role={:?}", p.id, p.role);
             self.changed();
             return Ok(());
@@ -1401,6 +1408,8 @@ impl Desktop {
                         id == p.id && nodes.get(panel).and_then(Self::panel_command).is_none()
                     })
                 });
+                let first_applet_scene =
+                    p.role == Some(Role::SpatialApplet) && p.nodes.is_empty() && !nodes.is_empty();
                 p.nodes = nodes;
                 p.spawn_frames.retain(|id, _| {
                     p.nodes.get(id).is_some_and(|n| {
@@ -1414,6 +1423,19 @@ impl Desktop {
                 p.revision = rev;
                 self.changed();
                 self.count("scene_transactions");
+                if first_applet_scene {
+                    for provider in self
+                        .peers
+                        .values()
+                        .filter(|peer| peer.role == Some(Role::SurfaceProvider))
+                    {
+                        provider.send_event(
+                            &self.session,
+                            "SpatialAppletReady",
+                            json!({"pid":p.socket()?.peer_pid()?,"endpoint":p.endpoint}),
+                        )?;
+                    }
+                }
                 p.send(
                     &self.session,
                     "SceneApplied",
@@ -1766,7 +1788,25 @@ impl Desktop {
                     if payload["intent"] != "launch" {
                         ensure!(self.windows.contains_key(&key(payload)?), "unknown_surface");
                     }
-                    self.forward_request(p.id, request, "WindowIntent", payload.clone())?;
+                    let app = payload["app_id"]
+                        .as_str()
+                        .map(|id| id.trim_end_matches(".desktop"));
+                    if payload["intent"] == "launch"
+                        && self.peers.values().any(|peer| {
+                            peer.role == Some(Role::SpatialApplet)
+                                && Some(peer.endpoint.as_str()) == app
+                                && !peer.nodes.is_empty()
+                        })
+                    {
+                        p.send(
+                            &self.session,
+                            "IntentAccepted",
+                            request,
+                            json!({"success":true,"app_id":payload["app_id"]}),
+                        )?;
+                    } else {
+                        self.forward_request(p.id, request, "WindowIntent", payload.clone())?;
+                    }
                 } else {
                     self.window_intent(payload.clone())?;
                     p.send(
@@ -1862,6 +1902,7 @@ impl Desktop {
                 p.send(&self.session, "SpatialSettings", request, json!({
                     "theme": self.aether_theme, "presets": self.aether_presets,
                     "skin": skin, "fullscreen_convergence": self.fullscreen_convergence,
+                    "device_capability_profile": self.device_profile,
                     "horizontal_fov_deg": self.cognitive_fov(),
                     "snapshot_access": self.snapshot_access, "snapshot_events": self.snapshot_events,
                     "cognitive_widget_surfaces": self.peers.values().map(|peer| peer.widget_surfaces.len()).sum::<usize>(),
