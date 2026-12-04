@@ -9,7 +9,12 @@ pub enum Tile<'a> {
     Transparent,
     CoverOutline,
     Node(&'a Node),
-    ShellPanel(&'a [ShellPanelNode<'a>]),
+    ShellPanel {
+        nodes: &'a [ShellPanelNode<'a>],
+        backdrop: Option<&'a [u8]>,
+        /// Half-open rectangle in the complete panel's raster coordinates.
+        region: [u32; 4],
+    },
     Window {
         width: u32,
         height: u32,
@@ -20,6 +25,7 @@ pub enum Tile<'a> {
     },
     Icon(&'static str),
 }
+#[derive(Clone)]
 pub struct ShellPanelNode<'a> {
     pub depth: f32,
     pub node: &'a Node,
@@ -32,7 +38,7 @@ pub struct ShellPanelNode<'a> {
 use std::sync::Arc;
 
 pub enum PanelPixels {
-    Owned(Vec<u8>),
+    Owned(Arc<Vec<u8>>),
     Surface(std::rc::Rc<std::cell::RefCell<Vec<u8>>>),
 }
 pub enum PixelBytes<'a> {
@@ -49,6 +55,10 @@ impl std::ops::Deref for PixelBytes<'_> {
     }
 }
 impl PanelPixels {
+    pub fn owned(bytes: Vec<u8>) -> Self {
+        Self::Owned(Arc::new(bytes))
+    }
+
     pub fn read(&self) -> PixelBytes<'_> {
         match self {
             Self::Owned(bytes) => PixelBytes::Tile(bytes),
@@ -58,7 +68,7 @@ impl PanelPixels {
 }
 impl Default for PanelPixels {
     fn default() -> Self {
-        Self::Owned(Vec::new())
+        Self::owned(Vec::new())
     }
 }
 #[derive(Clone)]

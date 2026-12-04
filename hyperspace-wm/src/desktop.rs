@@ -358,6 +358,7 @@ pub struct Desktop {
     snapshot_events: VecDeque<(u64, &'static str)>,
     snapshot_event_sequence: u64,
     agent_presence: Option<(u64, xr_agent_avatar::Presence, Option<String>)>,
+    shell_cache: BTreeMap<String, spatial_ui::ShellRaster>,
     raster_cache: BTreeMap<String, VecDeque<(Value, Arc<PanelPixels>)>>,
     stats: Value,
 }
@@ -575,6 +576,7 @@ impl Desktop {
             snapshot_events: VecDeque::new(),
             snapshot_event_sequence: 0,
             agent_presence: None,
+            shell_cache: BTreeMap::new(),
             raster_cache: BTreeMap::new(),
             stats: json!({"connections":0,"disconnects":0,"scene_transactions":0,"shm_commits":0,"buffer_releases":0,"input_events":0,"cancellations":0,"protocol_errors":0,"focus_changes":0}),
         })

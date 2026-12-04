@@ -66,7 +66,7 @@ fn hover_reuses_other_rasters_without_freezing_text_or_window_updates() {
             state: json!({"role":"toplevel","workspace":0}),
             width: 32,
             height: 32,
-            pixels: Arc::new(PanelPixels::Owned(vec![255; 32 * 32 * 4])),
+            pixels: Arc::new(PanelPixels::owned(vec![255; 32 * 32 * 4])),
             position: [0., 1.5, -1.5],
             rotation: [0.; 3],
             placed: true,
@@ -91,7 +91,7 @@ fn hover_reuses_other_rasters_without_freezing_text_or_window_updates() {
     assert_eq!(window.state["commit_serial"], "2");
     protocol["title"] = json!("renamed");
     assert!(window.update_protocol_state(protocol));
-    let next_pixels = Arc::new(PanelPixels::Owned(vec![37; 32 * 32 * 4]));
+    let next_pixels = Arc::new(PanelPixels::owned(vec![37; 32 * 32 * 4]));
     d.windows.get_mut("test:1").unwrap().pixels = next_pixels.clone();
     d.refresh_window_panel("test:1", false);
     let (updated, layout_changed) = d
@@ -179,7 +179,7 @@ fn hover_reuses_other_rasters_without_freezing_text_or_window_updates() {
         .text = "updated".into();
     d.windows.get_mut("test:1").unwrap().frame += 1;
     d.windows.get_mut("test:1").unwrap().pixels =
-        Arc::new(PanelPixels::Owned(vec![128; 32 * 32 * 4]));
+        Arc::new(PanelPixels::owned(vec![128; 32 * 32 * 4]));
     let updated = rasters(&mut d);
     assert!(!Arc::ptr_eq(&updated["node:1:b"], &normal["node:1:b"]));
     assert!(!Arc::ptr_eq(
@@ -429,7 +429,7 @@ fn interaction_desktop() -> Desktop {
         vec!["focus.v1".into(), "window.v1".into()],
     ));
     for (key, x, id) in [("test:1", 0., "1"), ("test:2", 1.2, "2")] {
-        d.windows.insert(key.into(),Window {owner:9,state:json!({"role":"toplevel","workspace":0,"width":800,"height":600,"surface_id":id,"window_server_generation":"test"}),width:800,height:600,pixels:Arc::new(PanelPixels::Owned(vec![255;800*600*4])),position:[x,1.5,-1.5],rotation:[0.;3],placed:true,size:[0.8,0.6],frame:1,last_submission:1,opaque:false,minimized:false,curved:false});
+        d.windows.insert(key.into(),Window {owner:9,state:json!({"role":"toplevel","workspace":0,"width":800,"height":600,"surface_id":id,"window_server_generation":"test"}),width:800,height:600,pixels:Arc::new(PanelPixels::owned(vec![255;800*600*4])),position:[x,1.5,-1.5],rotation:[0.;3],placed:true,size:[0.8,0.6],frame:1,last_submission:1,opaque:false,minimized:false,curved:false});
     }
     d.focus = Some("test:1".into());
     d.focus_applied = true;
@@ -779,7 +779,7 @@ fn windowless_files_preserves_transparency_and_shared_curved_controls() {
         state: json!({"app_id":"org.openkylin.XRFiles","role":"toplevel","workspace":0,"mapped":true,"width":1600,"height":900}),
         width: 1600,
         height: 900,
-        pixels: Arc::new(PanelPixels::Owned(vec![0; 1600 * 900 * 4])),
+        pixels: Arc::new(PanelPixels::owned(vec![0; 1600 * 900 * 4])),
         position: [0., 1.6, -1.8],
         rotation: [0.; 3],
         placed: true,

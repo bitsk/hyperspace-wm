@@ -41,6 +41,10 @@ struct ShellPanel<'a> {
     nodes: Vec<ShellPanelNode<'a>>,
 }
 
+#[path = "shell_raster.rs"]
+mod shell_raster;
+pub(super) use shell_raster::ShellRaster;
+
 impl ShellPanel<'_> {
     fn selection_id(&self, selected: &ShellPanelNode<'_>) -> String {
         format!("aether-selection:{}:{}", self.id, selected.node.node_id)
@@ -930,6 +934,8 @@ impl Desktop {
         let draws = self.draws();
         let mut live: BTreeSet<_> = draws.iter().map(|d| d.id.clone()).collect();
         let mut updates = Vec::new();
+        let mut old_shells = std::mem::take(&mut self.shell_cache);
+        let mut shells = BTreeMap::new();
         for shell in self.shell_panels(&draws) {
             if let Some(selected) = self.selected_cover(&shell) {
                 let logical = [selected.rect[2], selected.rect[3]].map(|v| v.round() as u32);
@@ -941,7 +947,7 @@ impl Desktop {
                 {
                     Arc::clone(cached)
                 } else {
-                    let pixels = Arc::new(PanelPixels::Owned(rasterize(
+                    let pixels = Arc::new(PanelPixels::owned(rasterize(
                         Tile::CoverOutline,
                         logical,
                         [width, height],
@@ -962,57 +968,14 @@ impl Desktop {
             let logical = shell.frame.logical.map(|n| n as u32);
             let scale = (2048. / logical[0].max(logical[1]) as f64).min(2.);
             let [width, height] = logical.map(|n| (n as f64 * scale).round().max(1.) as u32);
-            let key = json!([
-                self.palette_revision, logical,
-                shell
-                    .nodes
-                    .iter()
-                    .map(|n| {
-                        let widget = n.node;
-                        json!([
-                            widget.kind,
-                            widget.text,
-                            widget.icon_id,
-                            widget.style_id,
-                            widget.enabled,
-                            widget.value,
-                            widget.min,
-                            widget.max,
-                            n.rect,
-                            n.radius,
-                            n.rim,
-                            n.hovered,
-                            n.pressed
-                        ])
-                    })
-                    .collect::<Vec<_>>()
-            ]);
-            let cached = self
-                .raster_cache
-                .get(&shell.id)
-                .and_then(|entries| entries.front());
-            let pixels = match cached {
-                Some((old, pixels)) if old == &key => Arc::clone(pixels),
-                _ => {
-                    let pixels = Arc::new(PanelPixels::Owned(rasterize(
-                        Tile::ShellPanel(&shell.nodes),
-                        logical,
-                        [width, height],
-                        theme,
-                    )?));
-                    updates.push((shell.id.clone(), key, Arc::clone(&pixels)));
-                    pixels
-                }
-            };
-            live.insert(shell.id.clone());
-            panels.push(Panel {
-                id: shell.id,
-                width,
-                height,
-                bgra: pixels,
-                damage: None,
-            });
+            let (cache, pixels, damage) = shell_raster::update_shell(
+                old_shells.remove(&shell.id), &shell.nodes, self.palette_revision, logical,
+                [width, height], theme, &rasterize,
+            )?;
+            shells.insert(shell.id.clone(), cache);
+            panels.push(Panel { id: shell.id, width, height, bgra: pixels, damage });
         }
+        self.shell_cache = shells;
         self.raster_cache.retain(|id, _| live.contains(id));
         for (id, key, pixels) in updates {
             self.raster_cache
@@ -1095,7 +1058,7 @@ impl Desktop {
                 Source::Curve(_) => Tile::Icon("ukui-xr-curve"),
             };
             let (raster_w, raster_h) = raster_size(&draw);
-            let pixels = Arc::new(PanelPixels::Owned(rasterize(
+            let pixels = Arc::new(PanelPixels::owned(rasterize(
                 tile,
                 [width, height],
                 [raster_w, raster_h],

@@ -685,7 +685,7 @@ mod tests {
                 state: json!({"title":"Snapshot test window","role":"toplevel","mapped":true}),
                 width: 2,
                 height: 2,
-                pixels: Arc::new(PanelPixels::Owned(image.clone())),
+                pixels: Arc::new(PanelPixels::owned(image.clone())),
                 position: [0., 1.6, -2.],
                 rotation: [0.; 3],
                 placed: true,

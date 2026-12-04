@@ -13,6 +13,7 @@ use xr_component_ipc::Node;
 use xr_spatial_kit::{TextStyle, Theme};
 
 thread_local! {
+    static PANEL_SCRATCH: RefCell<Option<sk::Pixmap>> = const { RefCell::new(None) };
     static FONTS: RefCell<(FontSystem, SwashCache)> = RefCell::new((FontSystem::new(), SwashCache::new()));
 }
 
@@ -31,21 +32,42 @@ pub fn rasterize(
         raster.iter().all(|n| (1..=2048).contains(n)),
         "invalid shell tile size {raster:?}"
     );
+    let scale = sk::Transform::from_scale(raster[0] as f32 / logical[0] as f32, raster[1] as f32 / logical[1] as f32);
+    if let Tile::ShellPanel { nodes, region, backdrop } = tile {
+        // Keep the original canvas coordinates and clip extent. Translating
+        // vector paths into a smaller pixmap changes tiny-skia edge coverage.
+        return PANEL_SCRATCH.with_borrow_mut(|scratch| {
+            let pixels = scratch.take().filter(|p| [p.width(),p.height()] == raster)
+                .or_else(|| sk::Pixmap::new(raster[0],raster[1])).context("allocate panel scratch")?;
+            let mut canvas = Canvas { pixels, scale };
+            let [l,t,r,b] = region;
+            let stride = ((r-l)*4) as usize;
+            let rows = (t..b).map(|y| ((y*raster[0]+l)*4) as usize);
+            for i in rows.clone() {
+                let row = &mut canvas.pixels.data_mut()[i..i+stride];
+                if let Some(base) = backdrop {
+                    row.copy_from_slice(&base[i..i+stride]);
+                    swap_rb(row);
+                } else { row.fill(0); }
+            }
+            for n in nodes { paint_panel_node(&mut canvas, n, theme)?; }
+            let mut out = Vec::with_capacity(stride*(b-t) as usize);
+            for i in rows {
+                out.extend_from_slice(&canvas.pixels.data()[i..i+stride]);
+            }
+            swap_rb(&mut out);
+            *scratch = Some(canvas.pixels);
+            Ok(out)
+        });
+    }
     let mut canvas = Canvas {
         pixels: sk::Pixmap::new(raster[0], raster[1]).context("allocate shell tile")?,
-        scale: sk::Transform::from_scale(
-            raster[0] as f32 / logical[0] as f32,
-            raster[1] as f32 / logical[1] as f32,
-        ),
+        scale,
     };
     let rect = [0., 0., logical[0] as f32, logical[1] as f32];
     match tile {
         Tile::Node(node) => paint_node(&mut canvas, node, rect, theme)?,
-        Tile::ShellPanel(nodes) => {
-            for node in nodes {
-                paint_panel_node(&mut canvas, node, theme)?;
-            }
-        }
+        Tile::ShellPanel { .. } => unreachable!(),
         Tile::Window {
             width,
             height,
@@ -878,4 +900,27 @@ fn atlas_preserves_premultiplied_channels() {
     let mut pixels = canvas.pixels.take();
     swap_rb(&mut pixels);
     assert_eq!(pixels, [0, 0, 128, 128, 255, 0, 0, 255, 0, 0, 0, 0]);
+}
+
+#[test]
+fn damaged_panel_matches_full_raster_with_overlapping_text_and_slider() {
+    let nodes = [("Card", "card"), ("Button", "button.secondary"), ("Slider", "slider.capsule")]
+        .map(|(kind, style)| serde_json::from_value::<Node>(serde_json::json!({
+            "node_id": kind, "kind": kind, "style_id": style, "text": "Office 42",
+            "value": 0.4, "max": 1.0
+        })).unwrap());
+    let items: Vec<_> = nodes.iter().zip([[0.,0.,270.,160.],[52.5,38.,117.,45.],[141.,73.5,106.,19.]])
+        .map(|(node,rect)| ShellPanelNode { depth: 0.,node,rect,radius: 9.,rim: 1.,hovered: true,pressed: false }).collect();
+    let theme = Theme::default();
+    let logical = [270,160];
+    let raster = [401,238];
+    let draw = |region| rasterize(Tile::ShellPanel {nodes:&items,region, backdrop: None}, logical, raster, &theme).unwrap();
+    let complete = draw([0,0,raster[0],raster[1]]);
+    for [l,t,r,b] in [[42,28,298,145],[98,75,164,110],[202,91,363,136]] {
+        let patch = draw([l,t,r,b]);
+        for (y,row) in (t..b).zip(patch.chunks_exact(((r-l)*4) as usize)) {
+            let i=((y*raster[0]+l)*4) as usize;
+            assert_eq!(row.iter().zip(&complete[i..i+row.len()]).position(|(a,b)| a!=b),None,"mismatch in row {y} of {l},{t}");
+        }
+    }
 }
