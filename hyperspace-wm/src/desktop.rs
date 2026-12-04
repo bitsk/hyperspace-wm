@@ -1702,8 +1702,9 @@ impl Desktop {
                     if regions.is_empty() {
                         return Ok((width_px, height_px, None, regions));
                     }
-                    // Map once after validating extent and the immutable seals. No partial write can fail.
-                    let packed = unsafe { memmap2::MmapOptions::new().map(&snapshot) }
+                    // A sealed snapshot is immutable. A private read-only mapping also works
+                    // on kernels that reject shared mappings of write-sealed files.
+                    let packed = unsafe { memmap2::MmapOptions::new().map_copy_read_only(&snapshot) }
                         .context("map sealed damage")?;
                     let backing = match (&*w.pixels, initialized) {
                         (PanelPixels::Surface(backing), true) => std::rc::Rc::clone(backing),
