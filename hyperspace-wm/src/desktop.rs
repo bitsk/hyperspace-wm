@@ -1791,7 +1791,10 @@ impl Desktop {
                     }
                     let app = payload["app_id"]
                         .as_str()
-                        .map(|id| id.trim_end_matches(".desktop"));
+                        .map(|id| match id.trim_end_matches(".desktop") {
+                            "org.openkylin.Zhiwei" => "xr-zhiwei",
+                            endpoint => endpoint,
+                        });
                     if payload["intent"] == "launch"
                         && self.peers.values().any(|peer| {
                             peer.role == Some(Role::SpatialApplet)
