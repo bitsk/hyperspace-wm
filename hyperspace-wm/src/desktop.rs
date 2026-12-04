@@ -1688,26 +1688,12 @@ impl Desktop {
                         .context("map sealed damage")?;
                     let backing = match (&*w.pixels, initialized) {
                         (PanelPixels::Surface(backing), true) => std::rc::Rc::clone(backing),
+                        (PanelPixels::Owned(bytes), true) => std::rc::Rc::new(RefCell::new(bytes.as_ref().clone())),
                         _ => std::rc::Rc::new(RefCell::new(vec![0; (width * height * 4) as usize])),
                     };
-                    let mut cursor = 0;
-                    {
-                        let mut bytes = backing.borrow_mut();
-                        for &[left, top, right, bottom] in &regions {
-                            let row_bytes = ((right - left) * 4) as usize;
-                            for y in top..bottom {
-                                let start = ((y * width_px + left) * 4) as usize;
-                                let row = &mut bytes[start..start + row_bytes];
-                                row.copy_from_slice(&packed[cursor..cursor + row_bytes]);
-                                if opaque {
-                                    for px in row.chunks_exact_mut(4) {
-                                        px[3] = 255;
-                                    }
-                                }
-                                cursor += row_bytes;
-                            }
-                        }
-                    }
+                    let initialized = initialized && matches!(&*w.pixels, PanelPixels::Surface(_));
+                    let regions = shm_damage::apply(&mut backing.borrow_mut(), width_px, &packed, &regions, opaque, initialized);
+                    if regions.is_empty() { return Ok((width_px, height_px, None, regions)); }
                     Ok((
                         width_px,
                         height_px,
@@ -3266,6 +3252,9 @@ mod cognitive_widgets;
 mod orbit;
 #[path = "trusted_gate.rs"]
 mod trusted_gate;
+
+#[path = "shm_damage.rs"]
+mod shm_damage;
 
 #[path = "spatial_ui.rs"]
 pub(crate) mod spatial_ui;
