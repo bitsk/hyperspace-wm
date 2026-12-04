@@ -1,4 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
+// Opaque SHM buffers may use any value for X. Compare pixel words
+// through the vectorizable word reduction, without touching a producer buffer.
+#[inline]
+fn same_pixels(old: &[u8], new: &[u8], opaque: bool) -> bool {
+    if !opaque {
+        return old == new;
+    }
+    let mask = u32::from_ne_bytes([255, 255, 255, 0]);
+    let difference = old
+        .chunks_exact(4)
+        .zip(new.chunks_exact(4))
+        .fold(0, |acc, (a, b)| {
+            acc | (u32::from_ne_bytes(a.try_into().unwrap())
+                ^ u32::from_ne_bytes(b.try_into().unwrap()))
+        });
+    difference & mask == 0
+}
+
 /// A toolkit may invalidate its entire viewport for one edit. Compare only
 /// pixels in the submitted rectangles, before handing damage to the scan owner.
 pub(super) fn apply(
@@ -24,22 +42,12 @@ pub(super) fn apply(
                 let pos = (y - t) as usize * row_bytes;
                 let old = &mut dst[start..start + row_bytes];
                 let new = &patch[pos..pos + row_bytes];
-                if initialized && old == new {
-                    continue;
-                }
                 for (n, (out, src)) in old
                     .chunks_mut(BLOCK * 4)
                     .zip(new.chunks(BLOCK * 4))
                     .enumerate()
                 {
-                    if initialized
-                        && (out == src
-                            || (opaque
-                                && out
-                                    .chunks_exact(4)
-                                    .zip(src.chunks_exact(4))
-                                    .all(|(a, b)| a[..3] == b[..3])))
-                    {
+                    if initialized && !touched[n] && same_pixels(out, src, opaque) {
                         continue;
                     }
                     out.copy_from_slice(src);

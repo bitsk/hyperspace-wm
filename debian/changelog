@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen8+wivrn1+damage2) unstable; urgency=medium
+
+  * Track coplanar controls and compare opaque SHM spans by pixel word.
+
+ -- bits <bigbits@hackx.cc>  Sat, 05 Dec 2026 01:13:15 +0800
+
 hyperspace-wm (1.0.0~lumen8+wivrn1+damage1) unstable; urgency=medium
 
   * Cache the backdrop and repaint damaged shell nodes in panel coordinates.

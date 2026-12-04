@@ -1129,6 +1129,7 @@ impl Desktop {
             if let Some(selected) = self.selected_cover(&shell) {
                 let frame = shell.frame.curved_rect(selected.rect, 0.002);
                 geometry.push(Geometry {
+                footer_plane: None,
                     source: SurfaceSource::PanelRaster,
                     id: shell.selection_id(selected),
                     frame, radius: 0., rim: 0., border: 0., material: 0.,
@@ -1137,11 +1138,13 @@ impl Desktop {
                 });
             }
             geometry.push(Geometry {
+                footer_plane: None,
                 source: SurfaceSource::PanelRaster, id: shell.id.clone(), frame: shell.frame,
                 radius: 0., rim: 0., border: 0., material: 0., anchor: shell.frame.position,
                 group: shell.id, layer: 0., tint: [1.; 4], controls: [0.; 4],
             });
         }
+        let mut footer_planes = BTreeMap::new();
         geometry.extend(draws.into_iter()
             .filter(|draw| !self.batched_draw(draw))
             .map(|d| {
@@ -1202,7 +1205,16 @@ impl Desktop {
                         (theme.colour("card"), [if hovered {1.} else {0.},if pressed {1.} else {0.},0.,if matches!(original,Source::Grab(_)){1.}else{0.}])
                     }
                 };
+                let footer_plane = match &d.source {
+                    Source::Grab(k) | Source::Orb(k) | Source::Close(k) | Source::Minimize(k) | Source::Curve(k) => {
+                        let lift = self.companion_lifts.get(&d.id).copied().unwrap_or(0.);
+                        let next = footer_planes.len();
+                        Some(*footer_planes.entry((k.clone(), lift.to_bits())).or_insert(next))
+                    }
+                    _ => None,
+                };
                 Geometry {
+                    footer_plane,
                     source: self.surface_source(&d.source),
                     tint, controls,
                     id: d.id,

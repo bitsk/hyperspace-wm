@@ -92,6 +92,8 @@ pub enum SurfaceSource {
 
 #[derive(Clone, PartialEq)]
 pub struct Geometry {
+    /// Disjoint footer controls with the same owner and physical lift share a depth plane.
+    pub footer_plane: Option<usize>,
     pub source: SurfaceSource,
     pub id: String,
     pub frame: Frame,
