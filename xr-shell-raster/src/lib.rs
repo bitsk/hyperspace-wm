@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 //! Dirty shell tiles are rasterized once in premultiplied RGBA and handed to the BGRA atlas.
 mod art;
+mod pair_qr;
 use anyhow::{Context, Result, ensure};
 use cosmic_text::{
     Align, Attrs, Buffer, Ellipsize, EllipsizeHeightLimit, Family, FeatureTag, FontSystem, Metrics,
@@ -299,6 +300,23 @@ impl Canvas {
         );
     }
     fn icon(&mut self, rect: [f32; 4], id: &str, ink: [f32; 4]) -> Result<bool> {
+        if let Some(code) = id.strip_prefix("lumen-pair-") {
+            let Some(modules) = pair_qr::modules(code) else { return Ok(false) };
+            let mut qr = sk::Pixmap::new(116, 116).context("pairing QR dimensions")?;
+            qr.fill(sk::Color::WHITE);
+            let mut paint = sk::Paint::default();
+            paint.set_color(sk::Color::BLACK);
+            for (y, row) in modules.iter().enumerate() {
+                for (x, dark) in row.iter().enumerate() {
+                    if *dark {
+                        let cell = sk::Rect::from_xywh((16 + x * 4) as f32, (16 + y * 4) as f32, 4., 4.).unwrap();
+                        qr.fill_rect(cell, &paint, sk::Transform::identity(), None);
+                    }
+                }
+            }
+            self.image(rect, qr.as_ref());
+            return Ok(true);
+        }
         if let Some(hash) = id.strip_prefix("xr-rvab-") {
             let Some(data) = android_icon(hash)? else { return Ok(false) };
             let Ok(image) = sk::Pixmap::decode_png(&data) else { return Ok(false) };

@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen8+wivrn1+damage5) unstable; urgency=medium
+
+  * Render short authentication strings as scannable QR symbols.
+
+ -- bits <bigbits@hackx.cc>  Thu, 01 Jan 1970 00:00:00 +0000
+
 hyperspace-wm (1.0.0~lumen8+wivrn1+damage4) unstable; urgency=medium
 
   * Limit compact workspaces to three large windows and key the raster cache by size.
