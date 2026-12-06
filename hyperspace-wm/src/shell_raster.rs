@@ -10,6 +10,7 @@ struct PaintedNode {
 pub(crate) struct ShellRaster {
     palette: u64,
     logical: [u32; 2],
+    raster: [u32; 2],
     nodes: Vec<PaintedNode>,
     backdrop: Option<Arc<Vec<u8>>>,
     pixels: Arc<PanelPixels>,
@@ -84,7 +85,7 @@ pub(super) fn update_shell(
             }
         })
         .collect();
-    let previous = previous.filter(|old| old.palette == palette && old.logical == logical);
+    let previous = previous.filter(|old| old.palette == palette && old.logical == logical && old.raster == raster);
     let mut damage = previous
         .as_ref()
         .map(|old| dirty_regions(&old.nodes, &nodes));
@@ -190,6 +191,7 @@ pub(super) fn update_shell(
     let cache = ShellRaster {
         palette,
         logical,
+        raster,
         nodes,
         backdrop,
         pixels: Arc::clone(&pixels),

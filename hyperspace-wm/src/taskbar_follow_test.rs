@@ -1822,7 +1822,8 @@ fn compact_budget_shelves_overflow_and_keeps_the_restored_window() {
     }
     d.focus = Some("test:5".into());
     d.enforce_window_budget();
-    assert!(d.windows["test:1"].minimized && !d.windows["test:6"].minimized);
+    assert_eq!(d.windows.values().filter(|w| !w.minimized).count(), 4);
+    assert!(d.windows["test:1"].minimized && d.windows["test:2"].minimized && !d.windows["test:6"].minimized);
     d.set_focus(Some("test:1".into())).unwrap();
     d.enforce_window_budget();
     assert!(!d.windows["test:1"].minimized && d.windows["test:2"].minimized);

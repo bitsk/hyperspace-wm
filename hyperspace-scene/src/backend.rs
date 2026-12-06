@@ -121,7 +121,7 @@ impl DesktopDensity {
     }
 
     pub fn window_limit(self) -> usize {
-        match self { Self::Compact => 4, Self::High => 8 }
+        match self { Self::Compact => 3, Self::High => 8 }
     }
 
     pub fn raster(self, logical: [u32; 2]) -> [u32; 2] {
