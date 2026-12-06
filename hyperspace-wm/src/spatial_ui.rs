@@ -4,7 +4,7 @@ use hyperspace_scene::spatial::{Frame, add, dot, scale, sub};
 use hyperspace_scene::{Geometry, ShellPanelNode, SurfaceSource, Tile};
 use xr_spatial_kit::taskbar;
 
-const WINDOW_ARC: f32 = std::f32::consts::PI / 6.;
+pub(super) const WINDOW_ARC: f32 = std::f32::consts::PI / 6.;
 #[derive(Clone)]
 enum Source {
     Orbit(bool),
@@ -51,7 +51,7 @@ impl ShellPanel<'_> {
     }
 }
 
-fn raster_size(draw: &Draw) -> (u32, u32) {
+fn raster_size(draw: &Draw, density: hyperspace_scene::backend::DesktopDensity) -> (u32, u32) {
     if matches!(draw.source, Source::Shadow(_)) {
         return (1, 1);
     }
@@ -60,11 +60,7 @@ fn raster_size(draw: &Draw) -> (u32, u32) {
     if matches!(draw.source, Source::Window(_)) {
         return (w, h);
     }
-    let scale = (2048. / w.max(h) as f64).min(2.);
-    (
-        ((w as f64 * scale).round().max(1.)) as u32,
-        ((h as f64 * scale).round().max(1.)) as u32,
-    )
+    density.raster([w, h]).into()
 }
 impl Desktop {
     pub(super) fn node_policy<'a>(p: &'a Peer, node: &'a Node) -> &'a str {
@@ -122,6 +118,11 @@ impl Desktop {
         size: [f32; 2],
         rotation: [f32; 3],
     ) {
+        let safe = self.safe_window_position(key, position, size, rotation);
+        let rotation = if safe != position {
+            hyperspace_scene::spatial::user_facing(safe, self.horizon_head.unwrap().0)
+        } else { rotation };
+        let position = safe;
         self.moves.remove(key);
         if let Some(w) = self.windows.get_mut(key) {
             w.position = position;
@@ -488,6 +489,17 @@ impl Desktop {
         Some(frame)
     }
     pub(super) fn visible_window(&self, w: &Window) -> bool {
+        if let Some(parent) = w.state["parent_surface_id"].as_str() {
+            let generation = w.state["window_server_generation"].as_str().unwrap_or_default();
+            let mut ancestor = self.windows.get(&format!("{generation}:{parent}"));
+            for _ in 0..self.windows.len() {
+                let Some(a) = ancestor else { break };
+                if a.minimized || a.state["mapped"] == false ||
+                    a.state["workspace"].as_u64().unwrap_or(0) != u64::from(self.workspace) { return false; }
+                ancestor = a.state["parent_surface_id"].as_str().and_then(|id| self.windows.get(&format!("{generation}:{id}")));
+            }
+            if ancestor.is_some() { return false; }
+        }
         !w.minimized
             && w.placed
             && w.state["mapped"] != false
@@ -939,7 +951,7 @@ impl Desktop {
         for shell in self.shell_panels(&draws) {
             if let Some(selected) = self.selected_cover(&shell) {
                 let logical = [selected.rect[2], selected.rect[3]].map(|v| v.round() as u32);
-                let [width, height] = logical.map(|v| v * 2);
+                let [width, height] = self.density.raster(logical);
                 let cache_id =
                     format!("aether-cover-outline:{width}x{height}:{}", theme.radius("cover"));
                 let pixels = if let Some((_, cached)) =
@@ -966,8 +978,7 @@ impl Desktop {
                 });
             }
             let logical = shell.frame.logical.map(|n| n as u32);
-            let scale = (2048. / logical[0].max(logical[1]) as f64).min(2.);
-            let [width, height] = logical.map(|n| (n as f64 * scale).round().max(1.) as u32);
+            let [width, height] = self.density.raster(logical);
             let (cache, pixels, damage) = shell_raster::update_shell(
                 old_shells.remove(&shell.id), &shell.nodes, self.palette_revision, logical,
                 [width, height], theme, &rasterize,
@@ -994,7 +1005,7 @@ impl Desktop {
             }
             if let Source::Window(k) = &draw.source {
                 let w = &self.windows[k];
-                let (width, height) = raster_size(&draw);
+                let (width, height) = raster_size(&draw, self.density);
                 if (w.width, w.height) == (width, height) {
                     self.native_window_panels.insert(k.clone(), panels.len());
                     // The spatial shader clips the rounded outline. A native-size
@@ -1016,7 +1027,7 @@ impl Desktop {
                 .and_then(|entries| entries.iter().find(|(k, _)| k == &key))
                 .map(|(_, pixels)| pixels.clone())
             {
-                let (width, height) = raster_size(&draw);
+                let (width, height) = raster_size(&draw, self.density);
                 panels.push(Panel {
                     id: draw.id,
                     width,
@@ -1057,7 +1068,7 @@ impl Desktop {
                 Source::Minimize(_) => Tile::Icon("ukui-xr-minimize"),
                 Source::Curve(_) => Tile::Icon("ukui-xr-curve"),
             };
-            let (raster_w, raster_h) = raster_size(&draw);
+            let (raster_w, raster_h) = raster_size(&draw, self.density);
             let pixels = Arc::new(PanelPixels::owned(rasterize(
                 tile,
                 [width, height],
@@ -1236,6 +1247,7 @@ impl Desktop {
             && !self.moves.is_empty()
         {
             let step = Duration::from_secs_f32(dt);
+            let moving: Vec<_> = self.moves.keys().cloned().collect();
             self.moves.retain(|key, motion| {
                 let window = self
                     .windows
@@ -1249,6 +1261,7 @@ impl Desktop {
                 }
                 !done
             });
+            for key in moving { self.clear_window_overlap(&key); }
             changed = true;
         }
         let smoothing = 1. - (-dt / 0.075).exp();

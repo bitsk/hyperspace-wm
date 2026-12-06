@@ -96,6 +96,41 @@ impl FieldOfView {
     }
 }
 
+/// Pixel budgets use the physical eye viewport, independent of render-target supersampling.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum DesktopDensity {
+    Compact,
+    #[default]
+    High,
+}
+
+impl DeviceCapabilityProfile {
+    pub fn desktop_density(&self, horizontal_pixels: u32) -> DesktopDensity {
+        let ppd = f64::from(horizontal_pixels) / self.horizontal.as_degrees();
+        if self.form_factor == FormFactor::StandaloneHmd && (0.0..=25.0).contains(&ppd) && horizontal_pixels > 0 {
+            DesktopDensity::Compact
+        } else {
+            DesktopDensity::High
+        }
+    }
+}
+
+impl DesktopDensity {
+    pub fn window_size(self) -> [i32; 2] {
+        match self { Self::Compact => [1280, 800], Self::High => [1600, 1000] }
+    }
+
+    pub fn window_limit(self) -> usize {
+        match self { Self::Compact => 4, Self::High => 8 }
+    }
+
+    pub fn raster(self, logical: [u32; 2]) -> [u32; 2] {
+        let scale = match self { Self::Compact => 1.3, Self::High => 2.0_f64 };
+        let scale = scale.min(2048. / f64::from(logical[0].max(logical[1]).max(1)));
+        logical.map(|edge| (f64::from(edge) * scale).round().max(1.) as u32)
+    }
+}
+
 pub trait CompositorBackend {
     type Error;
     fn capabilities(&self) -> &DeviceCapabilityProfile;
@@ -105,4 +140,19 @@ impl FieldOfView {
     pub fn as_degrees(&self) -> f64 {
         self.0
     }
+}
+
+#[test]
+fn density_uses_physical_ppd_and_relaxes_streamed_desktops() {
+    let mut p = DeviceCapabilityProfile {
+        form_factor: FormFactor::StandaloneHmd, tracking_dof: TrackingDof::Six,
+        horizontal: FieldOfView::degrees(90.).unwrap(), vertical: FieldOfView::degrees(90.).unwrap(),
+        supported_blend_modes: vec![], input_capabilities: vec![],
+    };
+    assert_eq!(p.desktop_density(1800).raster([800,500]), [1040,650]);
+    assert_eq!(p.desktop_density(1800).window_size(), [1280,800]);
+    assert_eq!(p.desktop_density(3600).raster([800,500]), [1600,1000]);
+    assert_eq!(p.desktop_density(3600).raster([1600,1000]), [2048,1280]);
+    p.form_factor = FormFactor::WirelessStreamHmd;
+    assert_eq!(p.desktop_density(1800).window_limit(), 8);
 }

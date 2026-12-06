@@ -25,6 +25,9 @@ use xr_component_ipc::{
 use xr_protocols::{CAPABILITIES, Role, message_capability};
 use xr_spatial_kit::Theme;
 
+#[path = "placement.rs"]
+mod placement;
+
 pub const HOST_POINTER_SOURCE: &str = "host_pointer";
 
 /// The built-in UKUI tokens are immutable. `Theme::default()` parses its JSON on
@@ -260,6 +263,7 @@ impl SpatialUndoStack {
 const IMMERSIVE_MENU: u64 = u64::MAX;
 
 pub struct Desktop {
+    pub density: hyperspace_scene::backend::DesktopDensity,
     opaque_session: Option<u64>,
     immersive_overlay: bool,
     immersive_controls: bool,
@@ -434,6 +438,7 @@ impl Desktop {
         Ok(())
     }
     fn refresh_window_panel(&mut self, key: &str, size_changed: bool) {
+        if size_changed { self.clear_window_overlap(key); }
         // A native-size window with no dependent preview can replace its raster
         // without rebuilding peer nodes or recomputing spatial geometry.
         let window = &self.windows[key];
@@ -478,6 +483,7 @@ impl Desktop {
             path.display()
         );
         Ok(Self {
+            density: Default::default(),
             trusted_snapshot: None,
             last_seat_notice: None,
             synapse_channel: trusted_gate::inherited_synapse_channel()?,
@@ -802,6 +808,7 @@ impl Desktop {
             }
         }
         if self.state_dirty {
+            self.enforce_window_budget();
             self.state_dirty = false;
             self.revision += 1;
             self.broadcast("StateChanged", self.snapshot());
@@ -962,7 +969,7 @@ impl Desktop {
                 root.position = [0.9, 1.6, -1.8];
             }
             p.root = root;
-            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","aether_selection_geometry":self.direct_shell_panels,"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
+            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","aether_selection_geometry":self.direct_shell_panels,"default_window_size":self.density.window_size(),"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
             println!("XR_COMPONENT_CONNECTED id={} role={:?}", p.id, p.role);
             self.changed();
             return Ok(());
@@ -2130,7 +2137,9 @@ impl Desktop {
         }
         if let Some(key) = &k {
             if let Some(w) = self.windows.get_mut(key) {
+                let restoring = w.minimized;
                 w.minimized = false;
+                if restoring { self.clear_window_overlap(key); }
             }
         }
         self.pending_scroll = None;
@@ -3099,32 +3108,62 @@ impl Desktop {
         changed
     }
 
+    fn enforce_window_budget(&mut self) {
+        let limit = self.density.window_limit();
+        for workspace in 0..4 {
+            let mut windows: Vec<_> = self.windows.iter().filter(|(_, w)| {
+                !w.minimized && w.state["mapped"] == true && w.has_window_controls()
+                    && w.state["parent_surface_id"].is_null()
+                    && w.state["workspace"].as_u64().unwrap_or(0) == workspace
+                    && w.state["width"].as_u64().unwrap_or(0).saturating_mul(w.state["height"].as_u64().unwrap_or(0)) >= 800 * 600
+            }).map(|(key, w)| (self.focus.as_ref() == Some(key), w.state["surface_id"].as_str()
+                .and_then(|s| s.parse::<u64>().ok()).unwrap_or(0), key.clone())).collect();
+            let excess = windows.len().saturating_sub(limit);
+            if excess == 0 { continue; }
+            windows.sort();
+            for (_, _, key) in windows.into_iter().take(excess) {
+                self.windows.get_mut(&key).unwrap().minimized = true;
+            }
+            self.dirty = true;
+            self.semantic_dirty = true;
+        }
+    }
+
+    fn clear_window_overlap(&mut self, key: &str) {
+        let w = &self.windows[key];
+        if !w.placed { return; }
+        let safe = self.safe_window_position(key, w.position, w.size, w.rotation);
+        if safe != w.position {
+            let w = self.windows.get_mut(key).unwrap();
+            w.position = safe;
+            w.rotation = hyperspace_scene::spatial::user_facing(safe, self.horizon_head.unwrap().0);
+        }
+    }
+
+    fn safe_window_position(&self, key: &str, position: [f32; 3], size: [f32; 2], rotation: [f32; 3]) -> [f32; 3] {
+        use hyperspace_scene::spatial::Frame;
+        let Some((eye, _)) = self.horizon_head else { return position };
+        let Some(w) = self.windows.get(key) else { return position };
+        if !w.has_window_controls() || !w.state["parent_surface_id"].is_null() || self.orbit.is_some() {
+            return position;
+        }
+        let occupied: Vec<_> = self.windows.iter().filter(|(id, other)| {
+            id.as_str() != key && self.visible_window(other) && other.has_window_controls() && other.state["parent_surface_id"].is_null()
+        }).filter_map(|(id, _)| self.window_frame(id, 0)).collect();
+        let mut frame = Frame::new(position, size, Self::logical(w), rotation);
+        if w.curved { frame.curve = size[0] / spatial_ui::WINDOW_ARC; }
+        placement::place(eye, frame, &occupied)
+    }
+
     fn spawn_position(
         (eye, q): ([f32; 3], [f32; 4]),
         size: [f32; 2],
         logical: [f32; 2],
         occupied: &[hyperspace_scene::spatial::Frame],
     ) -> [f32; 3] {
-        use hyperspace_scene::spatial::{add, horizon_spawn, scale, sub};
-        // Prefer a clear central reading position. If the central field is
-        // already covered, place the new centre in front of the nearest hit.
-        let mut best = ([0.; 3], -1.);
-        for yaw in [0., -24., 24.] {
-            let position = Self::above_dock(eye, horizon_spawn(eye, q, yaw, 0., 1.8), size, logical);
-            let direction = sub(position, eye);
-            let clearance = occupied.iter().filter_map(|frame| {
-                let (xy, distance) = frame.project(eye, direction)?;
-                (frame.inside(xy) && distance > 0.).then_some(distance)
-            }).fold(1.03_f32, f32::min);
-            if clearance >= 1.03 {
-                return position;
-            }
-            if clearance > best.1 {
-                best = (direction, clearance);
-            }
-        }
-        let position = add(eye, scale(best.0, (best.1 - 0.03).clamp(0.45, 1.)));
-        Self::above_dock(eye, position, size, logical)
+        use hyperspace_scene::spatial::{Frame, horizon_spawn, user_facing};
+        let center = Self::above_dock(eye, horizon_spawn(eye, q, 0., 0., 1.8), size, logical);
+        placement::place(eye, Frame::new(center, size, logical, user_facing(center, eye)), occupied)
     }
 
     /// Only called with position-valid stereo views. A node freezes once per visible lifetime.

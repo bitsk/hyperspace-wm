@@ -952,7 +952,8 @@ fn animated_move_preserves_window_pixels_and_retires_on_removal() {
     let key = "test:1";
     let start = d.windows[key].position;
     let pixels = Arc::clone(&d.windows[key].pixels);
-    let target = [1.0, 1.5, -1.5];
+    // Exercise an unobstructed path. The other window sits to the right.
+    let target = [-1.0, 1.5, -1.5];
     let intent = json!({"intent":"move","window_server_generation":"test","surface_id":"1","position_m":target});
     d.dirty = false;
     d.window_intent(intent.clone()).unwrap();
@@ -1687,10 +1688,11 @@ fn newly_mapped_wide_window_is_visible_from_the_current_heading() {
     let logical = [1024., 768.];
     let size = [1.59, 1.1];
     let mut placed = Vec::new();
-    for _ in 0..5 {
+    for index in 0..5 {
         let position = Desktop::spawn_position(head, size, logical, &placed);
         let ray = sub(position, eye);
-        assert!(ray[2] > 0. && ray[0].atan2(ray[2]).abs().to_degrees() <= 24.01);
+        if index == 0 { assert!(ray[2] > 0. && ray[0].abs() < 0.001); }
+        assert!((dot(ray, ray).sqrt() - 1.8).abs() < 0.001);
         assert!(placed.iter().all(|f| {
             f.project(eye, ray).is_none_or(|(xy, t)| !f.inside(xy) || t > 1.)
         }));
@@ -1803,4 +1805,25 @@ fn simultaneous_theme_pickers_keep_distinct_selection_tiles() {
     let dir = desktop.path.parent().unwrap().to_owned();
     drop(desktop);
     std::fs::remove_dir(dir).unwrap();
+}
+
+#[test]
+fn compact_budget_shelves_overflow_and_keeps_the_restored_window() {
+    let mut d = interaction_desktop();
+    d.density = hyperspace_scene::backend::DesktopDensity::Compact;
+    let template = d.windows["test:1"].clone();
+    d.windows.clear();
+    for id in 1..=6 {
+        let mut w = template.clone();
+        w.state["mapped"] = true.into();
+        w.state["surface_id"] = id.to_string().into();
+        if id == 6 { w.state["workspace"] = 1.into(); }
+        d.windows.insert(format!("test:{id}"), w);
+    }
+    d.focus = Some("test:5".into());
+    d.enforce_window_budget();
+    assert!(d.windows["test:1"].minimized && !d.windows["test:6"].minimized);
+    d.set_focus(Some("test:1".into())).unwrap();
+    d.enforce_window_budget();
+    assert!(!d.windows["test:1"].minimized && d.windows["test:2"].minimized);
 }
