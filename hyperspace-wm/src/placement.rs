@@ -97,6 +97,8 @@ pub(super) fn place(eye: [f32; 3], requested: Frame, occupied: &[Frame]) -> [f32
             user_facing(position, eye),
         );
         frame.curve = requested.curve;
+        // Preserve the actual orientation when evaluating an unmodified request.
+        let frame = if position == requested.position { requested } else { frame };
         let envelope = Envelope::new(eye, frame);
         others.iter().all(|other| envelope.separated(other))
     };
