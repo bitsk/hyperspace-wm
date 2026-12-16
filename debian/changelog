@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen8+wivrn1+damage6) unstable; urgency=medium
+
+  * Resolve Back and focus against committed routes and reserve space for the keyboard.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 16 Dec 2026 17:25:23 +0800
+
 hyperspace-wm (1.0.0~lumen8+wivrn1+damage5) unstable; urgency=medium
 
   * Render short authentication strings as scannable QR symbols.
