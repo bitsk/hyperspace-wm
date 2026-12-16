@@ -170,10 +170,28 @@ impl Window {
     }
 
     fn windowless_files(&self) -> bool {
-        self.state["app_id"] == "org.openkylin.XRFiles" && self.state["role"] == "toplevel"
+        self.state["app_id"] == "org.openkylin.XRFiles"
+            && self.state["role"] == "toplevel"
+            && self.state["parent_surface_id"].is_null()
+    }
+
+    fn parent_key(&self) -> Option<String> {
+        let id = self.state["parent_surface_id"].as_str()?;
+        let generation = self.state["window_server_generation"].as_str()?;
+        Some(format!("{generation}:{id}"))
+    }
+
+    fn is_dialog(&self) -> bool {
+        self.state["parent_surface_id"].is_string()
+            && (self.state["role"] == "toplevel"
+                || (self.state["role"] == "xwayland"
+                    && self.state["x11_override_redirect"] == false))
     }
 
     fn has_window_controls(&self) -> bool {
+        if !self.state["parent_surface_id"].is_null() {
+            return false;
+        }
         match self.state["role"].as_str() {
             None | Some("toplevel") => true,
             Some("xwayland") => self.state["window_controls"] == true,
@@ -618,6 +636,13 @@ impl Desktop {
                 v["dmabuf_fourcc"] = json!(self.external_windows.get(k));
                 v["rotation_degrees"] = json!(w.rotation);
                 v["size_m"] = json!(w.size);
+                if w.state["parent_surface_id"].is_string()
+                    && let Some(frame) = self.window_frame(k, 0)
+                {
+                    v["position_m"] = json!(frame.position);
+                    v["size_m"] = json!(frame.size);
+                    v["curved"] = json!(frame.curve > 0.);
+                }
                 v["last_frame_id"] = json!(w.frame.to_string());
                 v
             })
@@ -1456,9 +1481,13 @@ impl Desktop {
                 ensure!(node_id(id), "invalid surface id");
                 let mut state = payload.clone();
                 state["window_server_generation"] = json!(p.generation);
+                let owner_workspace = payload["parent_surface_id"]
+                    .as_str()
+                    .and_then(|parent| self.windows.get(&format!("{}:{parent}", p.generation)))
+                    .and_then(|parent| parent.state["workspace"].as_u64());
                 state["workspace"] = json!(
-                    payload["workspace"]
-                        .as_u64()
+                    owner_workspace
+                        .or_else(|| payload["workspace"].as_u64())
                         .or_else(|| self
                             .windows
                             .get(&format!("{}:{id}", p.generation))
@@ -1523,10 +1552,12 @@ impl Desktop {
                 }
                 if !was_mapped
                     && self.windows[&k].state["mapped"] == true
-                    && self.windows[&k].has_window_controls()
                     && self.windows[&k].state["workspace"] == self.workspace
+                    && (self.windows[&k].has_window_controls() || self.dialog_of_focus(&k))
                 {
                     self.set_focus(Some(k.clone()))?;
+                } else if was_mapped && self.windows[&k].state["mapped"] == false {
+                    self.restore_surface_focus(&k)?;
                 }
                 self.state_dirty = true;
                 self.dirty |= layout_changed;
@@ -2037,6 +2068,51 @@ impl Desktop {
         }
         Ok(())
     }
+    fn dialog_of_focus(&self, key: &str) -> bool {
+        let Some(window) = self.windows.get(key) else {
+            return false;
+        };
+        window.is_dialog()
+            && self.navigation.surface_active
+            && self.focus.as_ref().is_some_and(|focus| {
+                window.parent_key().as_ref() == Some(focus)
+                    && self.windows.get(focus).is_some_and(|parent| {
+                        parent.owner == window.owner && self.visible_window(parent)
+                    })
+            })
+    }
+
+    // Follow the provider generation, never a title or an application identifier.
+    // The seat must acknowledge the new focus before it can receive any input.
+    fn restore_surface_focus(&mut self, gone: &str) -> Result<()> {
+        let Some(mut key) = self.focus.clone() else {
+            return Ok(());
+        };
+        for _ in 0..self.windows.len() {
+            let Some(window) = self.windows.get(&key) else {
+                break;
+            };
+            if key == gone {
+                let parent = window.parent_key().filter(|parent| {
+                    parent != gone
+                        && self
+                            .windows
+                            .get(parent)
+                            .is_some_and(|w| w.owner == window.owner && self.visible_window(w))
+                });
+                // A background dialog closing must not dismiss an active
+                // spatial applet or redirect its next Back to the client.
+                self.navigation.surface_active &= parent.is_some();
+                return self.update_surface_focus(parent);
+            }
+            let Some(parent) = window.parent_key() else {
+                break;
+            };
+            key = parent;
+        }
+        Ok(())
+    }
+
     fn remove_window(&mut self, k: &str) -> Result<()> {
         if self.external_windows.remove(k).is_some() {
             self.dmabuf_updates.push((format!("window:{k}"), None));
@@ -2081,9 +2157,7 @@ impl Desktop {
             self.cancel_source(&source, "target removed");
         }
         self.cancel_if(|t|matches!(t,Target::Window(key)|Target::Close(key)|Target::Move(key)|Target::Resize(key,_)|Target::Orb(key)|Target::Minimize(key)|Target::Curve(key) if key==k),"target removed");
-        if self.focus.as_deref() == Some(k) {
-            self.set_focus(None)?;
-        }
+        self.restore_surface_focus(k)?;
         if self.windows.remove(k).is_some() {
             self.changed();
         }
@@ -2140,6 +2214,9 @@ impl Desktop {
     fn set_focus(&mut self, k: Option<String>) -> Result<()> {
         self.end_applet_input()?;
         self.navigation.surface_active = k.is_some();
+        self.update_surface_focus(k)
+    }
+    fn update_surface_focus(&mut self, k: Option<String>) -> Result<()> {
         if self.focus == k && self.focus_applied {
             return Ok(());
         }

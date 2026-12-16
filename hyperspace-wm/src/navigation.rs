@@ -120,10 +120,11 @@ pub(super) fn fit(
     // Reserve a lower band for text input even before the keyboard opens.
     // Opening it must not move the page or cover the field under the pointer.
     let (tilt, height) = match (route.layer, vertical) {
-        (PanelLayer::Quick, Some(v)) => (0.17 * v, Some(0.56 * v)),
+        (PanelLayer::Quick | PanelLayer::Task, Some(v)) => (0.17 * v, Some(0.56 * v)),
         (PanelLayer::Keyboard, Some(v)) => (-0.30 * v, Some(0.30 * v)),
         (PanelLayer::Keyboard, None) => (pitch, None),
-        (PanelLayer::Notice, _) => (pitch, vertical),
+        (PanelLayer::Notice, Some(v)) => (0.34 * v, Some(0.22 * v)),
+        (PanelLayer::Notice, None) => (pitch, None),
         _ => (0., vertical.map(|v| v * 0.90)),
     };
     let extent = |span: f32| 2. * distance * (span.to_radians() * 0.5).tan();
@@ -325,7 +326,7 @@ impl Desktop {
             "hide"
         };
         Self::send_navigation(&self.session, &self.peers[&entry.owner], entry, intent)?;
-        if entry.route.layer == PanelLayer::Keyboard {
+        if entry.route.layer == PanelLayer::Keyboard && intent == "hide" {
             self.applet_input = None;
         }
         if self.immersive_controls && intent == "hide" && entry.route.layer == PanelLayer::Quick {

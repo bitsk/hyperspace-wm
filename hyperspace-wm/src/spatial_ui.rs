@@ -220,9 +220,6 @@ impl Desktop {
         let mut depth = 0;
         for _ in 0..16 {
             let w = &self.windows[&root];
-            if w.state["role"].as_str().is_none_or(|r| r == "toplevel") {
-                break;
-            }
             let Some(parent) = w.state["parent_surface_id"].as_str() else {
                 break;
             };
@@ -476,39 +473,59 @@ impl Desktop {
             }
         }
         frame.curve = if w.curved { w.size[0] / WINDOW_ARC } else { 0. };
-        if level < 16 && w.state["role"].as_str().is_some_and(|r| r != "toplevel") {
-            if let Some(parent) = w.state["parent_surface_id"].as_str() {
-                let pk = format!("{}:{parent}", w.state["window_server_generation"].as_str()?);
-                if self.orbit.is_some() && !self.windows.contains_key(&pk) {
-                    return None;
-                }
-                if self.windows.contains_key(&pk) {
-                    let parent = self.window_frame(&pk, level + 1)?;
-                    let x = w.state["popup_x"].as_f64().unwrap_or(0.) as f32;
-                    let y = w.state["popup_y"].as_f64().unwrap_or(0.) as f32;
-                    frame = parent.rect([x, y, logical[0], logical[1]], 0.004);
-                }
+        if let Some(pk) = w.parent_key() {
+            if level >= 16 || self.windows.get(&pk)?.owner != w.owner {
+                return None;
             }
+            let parent = self.window_frame(&pk, level + 1)?;
+            let [pw, ph] = parent.logical;
+            let [width, height] = logical;
+            let x = w.state["popup_x"].as_f64().unwrap_or(0.) as f32;
+            let y = w.state["popup_y"].as_f64().unwrap_or(0.) as f32;
+            // XDG toplevels do not have a parent-relative position. Preserve
+            // real popup, IME and subsurface coordinates, including negatives.
+            let rect = if w.is_dialog() {
+                let scale = 1_f32.min(pw / width).min(ph / height);
+                let (dw, dh) = (width * scale, height * scale);
+                let (dx, dy) = if w.state["role"] == "toplevel" {
+                    ((pw - dw) * 0.5, (ph - dh) * 0.5)
+                } else {
+                    (
+                        x.clamp(0., (pw - dw).max(0.)),
+                        y.clamp(0., (ph - dh).max(0.)),
+                    )
+                };
+                [dx, dy, dw, dh]
+            } else {
+                [x, y, width, height]
+            };
+            frame = parent.curved_rect(rect, 0.004);
+            frame.logical = logical;
         }
         Some(frame)
     }
     pub(super) fn visible_window(&self, w: &Window) -> bool {
-        if let Some(parent) = w.state["parent_surface_id"].as_str() {
-            let generation = w.state["window_server_generation"].as_str().unwrap_or_default();
-            let mut ancestor = self.windows.get(&format!("{generation}:{parent}"));
-            for _ in 0..self.windows.len() {
-                let Some(a) = ancestor else { break };
-                if a.minimized || a.state["mapped"] == false ||
-                    a.state["workspace"].as_u64().unwrap_or(0) != u64::from(self.workspace) { return false; }
-                ancestor = a.state["parent_surface_id"].as_str().and_then(|id| self.windows.get(&format!("{generation}:{id}")));
+        let mut current = w;
+        for _ in 0..=16 {
+            if current.owner != w.owner
+                || current.minimized
+                || !current.placed
+                || current.state["mapped"] == false
+                || current.frame == 0
+            {
+                return false;
             }
-            if ancestor.is_some() { return false; }
+            let Some(key) = current.parent_key() else {
+                return current.state["parent_surface_id"].is_null()
+                    && current.state["workspace"].as_u64().unwrap_or(0)
+                        == u64::from(self.workspace);
+            };
+            let Some(parent) = self.windows.get(&key) else {
+                return false;
+            };
+            current = parent;
         }
-        !w.minimized
-            && w.placed
-            && w.state["mapped"] != false
-            && w.state["workspace"].as_u64().unwrap_or(0) == self.workspace as u64
-            && w.frame != 0
+        false
     }
     pub(super) fn companion_frame(&self, k: &str, kind: &str) -> Option<Frame> {
         let panel = self.managed_panel(k).is_some();

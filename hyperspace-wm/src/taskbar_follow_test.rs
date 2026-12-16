@@ -443,6 +443,90 @@ fn inputs(d: &Desktop) -> Vec<Value> {
         .map(|(_, _, p)| p.clone())
         .collect()
 }
+fn attach_dialog(d: &mut Desktop) {
+    let mut dialog = d.windows["test:1"].clone();
+    dialog.state = json!({"role":"toplevel","workspace":0,"surface_id":"3",
+        "window_server_generation":"test","parent_surface_id":"1",
+        "width":400,"height":300,"mapped":true});
+    d.windows.insert("test:3".into(), dialog);
+}
+
+#[test]
+fn dialog_follows_its_owner_and_returns_focus_through_the_seat() {
+    let mut d = interaction_desktop();
+    attach_dialog(&mut d);
+    assert!(!d.dialog_of_focus("test:3"));
+    d.navigation.surface_active = true;
+    assert!(d.dialog_of_focus("test:3"));
+    assert!(!d.windows["test:3"].has_window_controls());
+    for curved in [false, true] {
+        let root = d.windows.get_mut("test:1").unwrap();
+        root.position[0] += 0.125;
+        root.curved = curved;
+        let parent = d.window_frame("test:1", 0).unwrap();
+        let child = d.window_frame("test:3", 0).unwrap();
+        close(child.position, parent.point([400., 300.], 0.004));
+        assert_eq!(child.curve > 0., curved);
+        assert_eq!(child.logical, [400., 300.]);
+    }
+    d.set_focus(Some("test:3".into())).unwrap();
+    d.controller_back().unwrap();
+    assert!(inputs(&d).is_empty());
+    d.acknowledge_focus(d.focus_epoch, Some("3"), true).unwrap();
+    d.controller_back().unwrap();
+    let events = inputs(&d);
+    assert_eq!(events.len(), 2);
+    assert!(
+        events
+            .iter()
+            .all(|e| e["surface_id"] == "3" && e["keycode"] == 1)
+    );
+    d.remove_window("test:3").unwrap();
+    assert_eq!(d.focus.as_deref(), Some("test:1"));
+    assert!(!d.focus_applied);
+    d.acknowledge_focus(d.focus_epoch, Some("1"), true).unwrap();
+    assert!(d.focus_applied);
+    attach_dialog(&mut d);
+    d.set_focus(Some("test:3".into())).unwrap();
+    d.navigation.surface_active = false;
+    d.remove_window("test:3").unwrap();
+    assert!(!d.navigation.surface_active);
+}
+
+#[test]
+fn x11_transients_fit_but_nested_popups_keep_their_offset() {
+    let mut d = interaction_desktop();
+    attach_dialog(&mut d);
+    let w = d.windows.get_mut("test:3").unwrap();
+    w.state["role"] = json!("xwayland");
+    w.state["x11_override_redirect"] = json!(false);
+    w.state["popup_x"] = json!(-90);
+    w.state["popup_y"] = json!(880);
+    w.state["width"] = json!(1600);
+    let root = d.window_frame("test:1", 0).unwrap();
+    let child = d.window_frame("test:3", 0).unwrap();
+    close(child.position, root.point([400., 525.], 0.004));
+    assert_eq!(child.logical, [1600., 300.]);
+    assert_eq!(child.size, [0.8, 0.15]);
+    let mut popup = d.windows["test:3"].clone();
+    popup.state = json!({"role":"popup","surface_id":"4","window_server_generation":"test",
+        "parent_surface_id":"3","popup_x":-60,"popup_y":10,"width":80,"height":40});
+    d.windows.insert("test:4".into(), popup);
+    close(
+        d.window_frame("test:4", 0).unwrap().position,
+        child.point([-20., 30.], 0.004),
+    );
+    assert!(d.visible_window(&d.windows["test:4"]));
+    d.windows.get_mut("test:1").unwrap().minimized = true;
+    assert!(!d.visible_window(&d.windows["test:4"]));
+    d.windows.get_mut("test:1").unwrap().minimized = false;
+    for parent in ["missing", "4"] {
+        d.windows.get_mut("test:3").unwrap().state["parent_surface_id"] = json!(parent);
+        assert!(!d.visible_window(&d.windows["test:4"]));
+        assert!(d.window_frame("test:4", 0).is_none());
+    }
+}
+
 #[test]
 fn popup_removal_reconciles_only_its_focused_ancestor() {
     let mut d = interaction_desktop();
@@ -653,6 +737,109 @@ fn component_scroll_requires_hovered_panel_threshold_and_cooldown() {
         .unwrap()
     );
     assert_eq!(count(&d), 2);
+}
+
+#[test]
+fn presets_and_field_limits_preserve_task_input_and_idle_rasters() {
+    use xr_component_ipc::{AetherPreset, AetherTheme, PanelLayer, PanelRoute};
+    use xr_spatial_kit::controls;
+    for fov in [[38., 22.], [100., 90.]] {
+        let mut d = interaction_desktop();
+        d.set_panel_field(fov).unwrap();
+        attach_dialog(&mut d);
+        let mut scene = Scene::new([720., 420.], [0.72, 0.42], [0., 1.5, -1.7], "world_locked");
+        controls::panel(
+            &mut scene,
+            Widget::horizon_panel("task", [720., 420.], [0.72, 0.42], 0., 8., 1.7),
+            "zhiwei",
+            "glass",
+            PanelRoute::new(PanelLayer::Task, &[], false),
+        );
+        scene.push(
+            Widget::button(
+                "send",
+                [24., 24., 180., 60.],
+                "Send",
+                "send",
+                "dock.pill-on",
+            )
+            .parent("task"),
+        );
+        scene.push(
+            Widget::horizon_panel("keys", [1240., 408.], [1.2, 0.395], 0., -11.5, 1.65).managed(
+                "keyboard",
+                PanelRoute::new(PanelLayer::Keyboard, &[], false),
+            ),
+        );
+        let mut p = peer(&d, 2, scene);
+        let head = d.horizon_head.unwrap();
+        Desktop::freeze_spawn_frames(&mut p, head, d.panel_field());
+        let elevation = |f: &hyperspace_scene::spatial::Frame, v| {
+            let [x, y, z] = sub(f.point([f.logical[0] * 0.5, v], 0.), head.0);
+            y.atan2(x.hypot(z)).to_degrees()
+        };
+        let task = p.spawn_frames["task"];
+        let keys = p.spawn_frames["keys"];
+        for frame in [task, keys] {
+            assert!(elevation(&frame, 0.) < fov[1] * 0.5);
+            assert!(elevation(&frame, frame.logical[1]) > -fov[1] * 0.5);
+            let [x, _, z] = sub(frame.point([0., 0.], 0.), head.0);
+            assert!(x.atan2(-z).to_degrees().abs() < fov[0] * 0.5);
+        }
+        assert!(elevation(&task, task.logical[1]) > elevation(&keys, 0.));
+        d.commit_navigation(&p, &p.nodes);
+        d.peers.insert(2, p);
+        let mut paints = BTreeSet::new();
+        for id in AetherPreset::ALL {
+            let theme = AetherTheme::Official { id };
+            if d.aether_theme().is_none() {
+                d.configure_aether(theme, &AetherPreset::ALL, true).unwrap();
+            } else {
+                d.publish_aether_theme(theme);
+            }
+            let start = Instant::now();
+            let (panels, _) = d
+                .panels(xr_shell_raster::rasterize, false)
+                .unwrap()
+                .unwrap();
+            let elapsed = start.elapsed();
+            for key in ["window:test:1", "window:test:3"] {
+                assert!(panels.iter().any(|p| p.id == key));
+            }
+            assert_eq!(
+                panels.iter().any(|p| p.id == "window:test:2"),
+                fov[0] == 100.
+            );
+            let send = panels.iter().find(|p| p.id == "node:2:send").unwrap();
+            let data = send.bgra.read();
+            assert_eq!(data.len(), (send.width * send.height * 4) as usize);
+            assert!(data.iter().any(|pixel| *pixel != 0));
+            paints.insert(data.to_vec());
+            drop(data);
+            let idle = Instant::now();
+            for _ in 0..240 {
+                assert!(
+                    d.panels(xr_shell_raster::rasterize, false)
+                        .unwrap()
+                        .is_none()
+                );
+            }
+            println!(
+                "P96 {id:?} {fov:?} rebuild_us={} idle_240_ns={}",
+                elapsed.as_micros(),
+                idle.elapsed().as_nanos()
+            );
+            close(d.peers[&2].spawn_frames["task"].position, task.position);
+        }
+        assert!(paints.len() > 1, "the palette must reach the raster cache");
+        if d.orbit.is_some() {
+            d.rotate_orbit(true).unwrap();
+            assert!(d.window_frame("test:2", 0).is_some());
+            assert!(d.window_frame("test:3", 0).is_none());
+            d.rotate_orbit(false).unwrap();
+            assert!(d.window_frame("test:3", 0).is_some());
+        }
+    }
 }
 
 #[test]
