@@ -71,6 +71,9 @@ fn main() -> Result<()> {
             Ok(line) => {
                 let line = line?;
                 match line.as_str() {
+                    "back" => wm.controller_back()?,
+                    "esc-down" => wm.host_key(1, true)?,
+                    "esc-up" => wm.host_key(1, false)?,
                     "start-timing" => {
                         timings = Some(Vec::new());
                         println!("ok");
@@ -139,6 +142,9 @@ fn main() -> Result<()> {
                             "{}",
                             json!({"theme":wm.aether_theme().map(AetherTheme::id),"windows":windows,"stats":snapshot["stats"],"companion":companion,
                             "selection_raster_changes":selection_raster_changes,
+                            "managed":wm.panel_poses().into_iter()
+                                .filter(|p| p.id.starts_with("shell-panel:"))
+                                .map(|p| json!([p.id, p.frame.position, p.frame.size])).collect::<Vec<_>>(),
                             "selection_marker":wm.panel_poses().into_iter().find(|p|p.id.starts_with("aether-selection:")).map(|p|p.id),
                             "peers":snapshot["components"].as_array().context("no peer list")?.len(),
                             "fds":std::fs::read_dir("/proc/self/fd")?.count()})

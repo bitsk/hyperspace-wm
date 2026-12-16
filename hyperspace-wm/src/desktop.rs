@@ -338,6 +338,7 @@ pub struct Desktop {
     last_page: BTreeMap<String, Instant>,
     pointer_ray: Option<[f32; 3]>,
     host_pointer_visible: bool,
+    navigation: navigation::Navigation,
     host_keys: BTreeSet<u32>,
     pub focused: bool,
     pub controller_visuals: u8,
@@ -559,6 +560,7 @@ impl Desktop {
             last_page: BTreeMap::new(),
             pointer_ray: None,
             host_pointer_visible: false,
+            navigation: Default::default(),
             host_keys: BTreeSet::new(),
             opaque_session: None,
             immersive_overlay: false,
@@ -823,6 +825,7 @@ impl Desktop {
         Ok(())
     }
     fn disconnect(&mut self, p: &Peer) -> Result<()> {
+        self.navigation.remove(p.id);
         if self.applet_input == Some(p.id) { self.end_applet_input()?; }
         if p.endpoint == "system_ui" { self.applet_input = None; }
         self.cancel_trusted_snapshot_if_owned(p.id);
@@ -969,7 +972,7 @@ impl Desktop {
                 root.position = [0.9, 1.6, -1.8];
             }
             p.root = root;
-            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","aether_selection_geometry":self.direct_shell_panels,"default_window_size":self.density.window_size(),"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
+            p.send(&self.session,"Welcome",request,json!({"protocol_major":2,"protocol_minor":0,"capabilities":p.capabilities,"session_generation":self.session,"component_id":p.id.to_string(),"component_generation":p.generation,"root_id":"root","scene_revision":"0","aether_selection_geometry":self.direct_shell_panels,"host_keyboard_pointer":self.navigation.host_keyboard_pointer,"default_window_size":self.density.window_size(),"dmabuf_feedback":self.dmabuf_feedback,"limits":{"metadata_bytes":65536,"nodes_per_component":512,"transaction_operations":128,"shm_max_dimension_px":8192,"shm_max_bytes":134217728}}))?;
             println!("XR_COMPONENT_CONNECTED id={} role={:?}", p.id, p.role);
             self.changed();
             return Ok(());
@@ -1332,6 +1335,7 @@ impl Desktop {
                         parent = &nodes.get(parent).context("parent missing")?.parent_id;
                     }
                 }
+                navigation::Navigation::validate(p, &nodes)?;
                 let mut bands = PopupBands::default();
                 for node in self
                     .peers
@@ -1368,6 +1372,10 @@ impl Desktop {
                             let Some(node) = nodes.get(n) else {
                                 return true;
                             };
+                            if navigation::Navigation::changed_root(p, &nodes, n)
+                                || !node.enabled || !node.visible
+                                || p.nodes.get(n).is_some_and(|old| old.action_id != node.action_id)
+                            { return true; }
                             let reference = (node.kind == "SurfaceReference").then(|| {
                                 format!("{}:{}", node.window_server_generation, node.surface_id)
                             });
@@ -1410,6 +1418,12 @@ impl Desktop {
                         id == p.id && nodes.get(panel).and_then(Self::panel_command).is_none()
                     })
                 });
+                let has_task = |nodes: &BTreeMap<String, Node>| nodes.values().any(|n| {
+                    n.navigation.as_ref().is_some_and(|r| r.layer == xr_component_ipc::PanelLayer::Task)
+                });
+                let mapped = p.role == Some(Role::SpatialApplet) && !has_task(&p.nodes)
+                    && has_task(&nodes) && self.peers.values().any(|s| s.role == Some(Role::SurfaceProvider));
+                self.commit_navigation(p, &nodes);
                 p.nodes = nodes;
                 p.spawn_frames.retain(|id, _| {
                     p.nodes.get(id).is_some_and(|n| {
@@ -1417,12 +1431,16 @@ impl Desktop {
                     })
                 });
                 if let Some(head) = self.horizon_head {
-                    Self::freeze_spawn_frames(p, head);
+                    Self::freeze_spawn_frames(p, head, self.panel_field());
                 }
                 p.root = root;
                 p.revision = rev;
                 self.changed();
                 self.count("scene_transactions");
+                if mapped {
+                    self.to_endpoint("surface_provider", "AppletMapped",
+                        json!({"app_id":p.endpoint,"pid":p.socket()?.peer_pid()?}))?;
+                }
                 p.send(
                     &self.session,
                     "SceneApplied",
@@ -1757,7 +1775,11 @@ impl Desktop {
                     matches!(p.role, Some(Role::ShellChrome | Role::SpatialApplet)),
                     "wrong_role"
                 );
-                if ["launch", "close", "resize"].contains(&payload["intent"].as_str().unwrap_or(""))
+                if payload["intent"] == "launch"
+                    && payload["app_id"].as_str().is_some_and(|id| self.select_running_task(id))
+                {
+                    p.send(&self.session, "IntentAccepted", request, payload.clone())?;
+                } else if ["launch", "close", "resize"].contains(&payload["intent"].as_str().unwrap_or(""))
                 {
                     if payload["intent"] != "launch" {
                         ensure!(self.windows.contains_key(&key(payload)?), "unknown_surface");
@@ -2117,6 +2139,7 @@ impl Desktop {
     }
     fn set_focus(&mut self, k: Option<String>) -> Result<()> {
         self.end_applet_input()?;
+        self.navigation.surface_active = k.is_some();
         if self.focus == k && self.focus_applied {
             return Ok(());
         }
@@ -2382,9 +2405,11 @@ impl Desktop {
         }
     }
     pub fn host_focus(&mut self, focused: bool) -> Result<()> {
+        self.navigation.host_keyboard_pointer = true;
         if self.focused && !focused {
             self.focused = false;
             self.host_pointer_visible = false;
+            self.navigation.esc_down = false;
             self.cancel("host window lost focus");
             self.set_focus(None)?;
         }
@@ -2393,6 +2418,12 @@ impl Desktop {
     }
 
     pub fn host_key(&mut self, keycode: u32, pressed: bool) -> Result<()> {
+        if keycode == 1 {
+            let edge = pressed && !self.navigation.esc_down;
+            self.navigation.esc_down = pressed;
+            if edge && self.focused { self.controller_back()?; }
+            return Ok(());
+        }
         if !self.focused || !self.focus_applied || self.focus.is_none() {
             return Ok(());
         }
@@ -2469,16 +2500,6 @@ impl Desktop {
         Ok(true)
     }
 
-    /// Controller back releases any capture before forwarding an Escape tap.
-    pub fn controller_back(&mut self) -> Result<()> {
-        ensure!(self.focused, "XR session not focused");
-        self.cancel("controller back");
-        if self.focus.is_some() && self.focus_applied {
-            self.surface_input(json!({"kind":"key","keycode":1,"pressed":true}))?;
-            self.surface_input(json!({"kind":"key","keycode":1,"pressed":false}))?;
-        }
-        Ok(())
-    }
     // CPU-side window pixels survive the OpenXR handoff. The new renderer has
     // an empty atlas and must upload the current desktop before its first frame.
     pub fn refresh_render_buffers(&mut self) {
@@ -2486,6 +2507,7 @@ impl Desktop {
     }
     pub fn set_xr_focus(&mut self, focused: bool) {
         if self.focused && !focused {
+            self.navigation.esc_down = false;
             self.cancel("XR focus lost");
             let _ = self.set_focus(None);
         }
@@ -2769,6 +2791,7 @@ impl Desktop {
                     self.ray_button(origin, direction, phase, source, button as u32)
                 }
             }
+            "back" => self.controller_back(),
             "focus_lost" => {
                 self.set_xr_focus(false);
                 Ok(())
@@ -2845,11 +2868,14 @@ impl Desktop {
         if phase == "release" && !self.focus_applied {
             self.pending_pointer = None;
         }
+        if phase == "press" && self.select_navigation(hit.as_ref().map(|(target, _)| target))? {
+            return Ok(());
+        }
         if phase == "press" && self.applet_input.is_some() {
             let keep = match &hit {
                 Some((Target::Node(id,node),_)) => self.peers.get(id).is_some_and(|p|
                     (self.applet_input == Some(*id) && p.nodes.get(node).is_some_and(|n| n.action_id == "entry"))
-                    || (p.endpoint == "system_ui" && p.nodes.get(node).is_some_and(|n| n.parent_id == "keyboard-panel"))),
+                    || (p.endpoint == "system_ui" && navigation::root_of(&p.nodes, node).is_some_and(|n| Self::panel_command(n) == Some("keyboard")))),
                 _ => false,
             };
             if !keep { self.end_applet_input()?; }
@@ -3065,7 +3091,7 @@ impl Desktop {
         self.ui_offset = offset.unwrap_or([0.; 3]);
     }
 
-    fn freeze_spawn_frames(peer: &mut Peer, (eye, q): ([f32; 3], [f32; 4])) -> bool {
+    fn freeze_spawn_frames(peer: &mut Peer, (eye, q): ([f32; 3], [f32; 4]), field: [Option<f32>;2]) -> bool {
         let yaw = (2. * (q[0] * q[2] + q[3] * q[1])).atan2(1. - 2. * (q[0] * q[0] + q[1] * q[1]));
         let (sin, cos) = yaw.sin_cos();
         let mut changed = false;
@@ -3077,11 +3103,14 @@ impl Desktop {
             if peer.spawn_frames.contains_key(&node.node_id) {
                 continue;
             }
+            let mut size = node.size_m;
             let position = if let Some(distance) = node.distance_m {
                 let pitch = Self::panel_command(node)
                     .and_then(PopupSlot::for_panel)
                     .map_or(node.pitch_deg, PopupSlot::pitch);
-                hyperspace_scene::spatial::horizon_spawn(eye, q, node.yaw_deg, pitch, distance)
+                let (yaw, pitch, fitted) = navigation::fit(node,pitch,distance,field);
+                size = fitted;
+                hyperspace_scene::spatial::horizon_spawn(eye, q, yaw, pitch, distance)
             } else {
                 let offset = node.position_m;
                 hyperspace_scene::spatial::add(
@@ -3098,7 +3127,7 @@ impl Desktop {
                 node.node_id.clone(),
                 hyperspace_scene::spatial::Frame::new(
                     position,
-                    node.size_m,
+                    size,
                     node.logical_size,
                     rotation,
                 ),
@@ -3202,8 +3231,9 @@ impl Desktop {
                 self.dirty = true;
             }
         }
+        let field=self.panel_field();
         for peer in self.peers.values_mut() {
-            if Self::freeze_spawn_frames(peer, head) {
+            if Self::freeze_spawn_frames(peer, head, field) {
                 self.dirty = true;
             }
         }
@@ -3283,6 +3313,8 @@ impl Drop for Desktop {
     }
 }
 
+#[path = "navigation.rs"]
+mod navigation;
 #[path = "cognitive.rs"]
 mod cognitive;
 #[path = "cognitive_widgets.rs"]

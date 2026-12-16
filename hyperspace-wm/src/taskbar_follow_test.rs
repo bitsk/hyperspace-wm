@@ -656,6 +656,62 @@ fn component_scroll_requires_hovered_panel_threshold_and_cooldown() {
 }
 
 #[test]
+fn managed_input_uses_the_committed_panel_and_keeps_the_keyboard_clear() {
+    use xr_component_ipc::{PanelLayer, PanelRoute};
+    let mut d = interaction_desktop();
+    d.set_panel_field([38., 22.]).unwrap();
+    let mut scene = Scene::new([760., 700.], [0.76, 0.7], [0., 1.5, -1.72], "world_locked");
+    let route = PanelRoute::new(PanelLayer::Quick, &["wifi", "detail"], false);
+    scene.push(Widget::horizon_panel("center", [760., 700.], [0.76, 0.7], -10., 10., 1.72)
+        .managed("control", route.clone()));
+    scene.push(Widget::horizon_panel("keys", [1240., 408.], [1.2, 0.395], 0., -11.5, 1.65)
+        .managed("keyboard", PanelRoute::new(PanelLayer::Keyboard, &[], false)));
+    let mut p = peer(&d, 2, scene);
+    let client = d.listener.accept().unwrap().unwrap();
+    navigation::Navigation::validate(&p, &p.nodes).unwrap();
+    let head = d.horizon_head.unwrap();
+    Desktop::freeze_spawn_frames(&mut p, head, d.panel_field());
+    let bounds = |id: &str| {
+        let frame = &p.spawn_frames[id];
+        let elevation = |v: f32| {
+            let [x, y, z] = sub(frame.point([frame.logical[0] * 0.5, v], 0.), head.0);
+            y.atan2(x.hypot(z)).to_degrees()
+        };
+        [elevation(0.), elevation(frame.logical[1])]
+    };
+    let page = bounds("center");
+    let keys = bounds("keys");
+    assert!(page[0] < 11. && page[1] > keys[0] && keys[1] > -11.);
+    d.commit_navigation(&p, &p.nodes);
+    d.peers.insert(2, p);
+    d.controller_back().unwrap();
+    let command = client.recv(100).unwrap().unwrap().message;
+    assert_eq!(command["payload"]["panel"], "keyboard");
+    assert_eq!(command["payload"]["intent"], "hide");
+    let mut p = d.peers.remove(&2).unwrap();
+    let mut nodes = p.nodes.clone();
+    nodes.remove("keys");
+    nodes.get_mut("center").unwrap().navigation.as_mut().unwrap().modal = true;
+    d.commit_navigation(&p, &nodes);
+    p.nodes = nodes;
+    d.peers.insert(2, p);
+    d.host_key(1, true).unwrap();
+    d.host_key(1, true).unwrap();
+    d.host_key(1, false).unwrap();
+    let command = client.recv(100).unwrap().unwrap().message;
+    assert_eq!(command["payload"]["intent"], "back");
+    assert!(!route.accepts(&command["payload"]));
+    assert!(client.recv(0).unwrap().is_none());
+    assert!(inputs(&d).is_empty());
+    d.navigation.remove(2);
+    d.controller_back().unwrap();
+    let events = inputs(&d);
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0]["keycode"], 1);
+    assert_eq!(events[1]["pressed"], false);
+}
+
+#[test]
 fn keyboard_uses_window_controls_and_curved_ray_geometry() {
     let mut d = interaction_desktop();
     d.windows.clear();
@@ -675,7 +731,7 @@ fn keyboard_uses_window_controls_and_curved_ray_geometry() {
     let mut p = peer(&d, 2, scene);
     let client = d.listener.accept().unwrap().unwrap();
     let head = d.horizon_head.unwrap();
-    Desktop::freeze_spawn_frames(&mut p, head);
+    Desktop::freeze_spawn_frames(&mut p, head, [None;2]);
     d.peers.insert(2, p);
     let k = "component:2:keyboard";
     let panel = |d: &Desktop| d.manipulation_frame(k).unwrap();
@@ -750,7 +806,7 @@ fn keyboard_uses_window_controls_and_curved_ray_geometry() {
             .unwrap();
     }
     let frame = panel(&d);
-    Desktop::freeze_spawn_frames(d.peers.get_mut(&2).unwrap(), head);
+    Desktop::freeze_spawn_frames(d.peers.get_mut(&2).unwrap(), head, [None;2]);
     close(panel(&d).position, frame.position);
     assert_eq!(panel(&d).size, frame.size);
 
@@ -1778,7 +1834,7 @@ fn simultaneous_theme_pickers_keep_distinct_selection_tiles() {
             owner.endpoint = "xr-settings".into();
             owner.role = Some(Role::SpatialApplet);
         }
-        Desktop::freeze_spawn_frames(&mut owner, desktop.horizon_head.unwrap());
+        Desktop::freeze_spawn_frames(&mut owner, desktop.horizon_head.unwrap(), [None;2]);
         desktop.peers.insert(id, owner);
         desktop.changed();
         desktop.panels(raster, false).unwrap();

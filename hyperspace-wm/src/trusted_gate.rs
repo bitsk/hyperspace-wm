@@ -291,7 +291,7 @@ impl Desktop {
             let node: Node = serde_json::from_value(widget.upsert())?;
             panel.nodes.insert(node.node_id.clone(), node);
         }
-        Self::freeze_spawn_frames(&mut panel, head);
+        Self::freeze_spawn_frames(&mut panel, head,self.panel_field());
         Ok(panel)
     }
 
