@@ -124,12 +124,34 @@ impl Peer {
             self.socket()?.send(&packet, &[])
         }
     }
+    // A client can exit on Back between the IPC poll and the last ray
+    // sample. Retire it in tick(), where captures, focus and routes are
+    // released together. Never send the same click or Back to another target.
+    fn deliver_ui(result: Result<()>) -> Result<bool> {
+        use std::io::ErrorKind::{BrokenPipe, ConnectionAborted, ConnectionReset, NotConnected};
+        match result {
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().is_some_and(|io| {
+                    matches!(
+                        io.kind(),
+                        ConnectionReset | BrokenPipe | ConnectionAborted | NotConnected
+                    )
+                }) =>
+            {
+                Ok(false)
+            }
+            other => other.map(|()| true),
+        }
+    }
     fn send_event(&self, session: &str, kind: &str, payload: Value) -> Result<bool> {
         if !accepts_event(&self.capabilities, kind) {
             return Ok(false);
         }
-        self.send(session, kind, "0", payload)?;
-        Ok(true)
+        let sent = self.send(session, kind, "0", payload);
+        if kind == "InputEvent" {
+            return Self::deliver_ui(sent);
+        }
+        sent.map(|()| true)
     }
     fn error(&self, session: &str, request: &str, code: &str, message: &str) -> Result<()> {
         self.send(

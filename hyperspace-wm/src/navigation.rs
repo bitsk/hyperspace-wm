@@ -228,14 +228,15 @@ impl Desktop {
             .get(&entry.root)
             .and_then(Self::panel_command)
             .context("panel no longer present")?;
-        peer.send(
+        Peer::deliver_ui(peer.send(
             session,
             "ComponentCommand",
             "0",
             json!({
                 "endpoint":peer.endpoint,"panel":panel,"intent":intent,"route":entry.route
             }),
-        )
+        ))
+        .map(|_| ())
     }
 
     pub(super) fn select_navigation(&mut self, target: Option<&Target>) -> Result<bool> {

@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen8+wivrn1+damage8) unstable; urgency=medium
+
+  * Retire a closing applet without terminating the desktop on its last hover.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Wed, 16 Dec 2026 18:29:06 +0800
+
 hyperspace-wm (1.0.0~lumen8+wivrn1+damage7) unstable; urgency=medium
 
   * Place client dialogs on their parent and restore acknowledged focus on close.

@@ -166,12 +166,12 @@ impl Desktop {
             return Ok(false);
         };
         // A managed root opts its owner into the close event, including spatial applets.
-        p.send(
+        Peer::deliver_ui(p.send(
             &self.session,
             "ComponentCommand",
             "",
             json!({"endpoint":p.endpoint,"panel":Self::panel_command(n),"intent":"hide"}),
-        )?;
+        ))?;
         Ok(true)
     }
     fn companion_keys(&self) -> impl Iterator<Item = String> + '_ {

@@ -528,6 +528,38 @@ fn x11_transients_fit_but_nested_popups_keep_their_offset() {
 }
 
 #[test]
+fn last_hover_after_back_does_not_terminate_the_desktop() {
+    let mut d = interaction_desktop();
+    let mut scene = Scene::new([640., 360.], [0.64, 0.36], [0., 1.5, -1.7], "world_locked");
+    scene.push(
+        Widget::horizon_panel("capsule", [640., 360.], [0.64, 0.36], 0., 0., 1.7).managed(
+            "zhiwei",
+            xr_component_ipc::PanelRoute::new(xr_component_ipc::PanelLayer::Task, &[], false),
+        ),
+    );
+    scene.push(
+        Widget::button("entry", [0., 0., 520., 60.], "", "entry", "dock.pill").parent("capsule"),
+    );
+    let mut applet = peer(&d, 4, scene);
+    applet.endpoint = "xr-zhiwei".into();
+    applet.role = Some(Role::SpatialApplet);
+    let client = d.listener.accept().unwrap().unwrap();
+    d.commit_navigation(&applet, &applet.nodes);
+    d.peers.insert(4, applet);
+    d.controller_back().unwrap();
+    // The applet exits between two input samples, before the next IPC poll.
+    drop(client);
+    d.emit_node(4, "entry", "hover", [10., 10.], "virtual:right")
+        .unwrap();
+    d.tick().unwrap();
+    assert!(!d.peers.contains_key(&4));
+    assert_eq!(d.focus.as_deref(), Some("test:1"));
+    assert!(inputs(&d).is_empty());
+    d.controller_back().unwrap();
+    assert_eq!(inputs(&d).len(), 2);
+}
+
+#[test]
 fn popup_removal_reconciles_only_its_focused_ancestor() {
     let mut d = interaction_desktop();
     let mut popup = d.windows["test:1"].clone();
