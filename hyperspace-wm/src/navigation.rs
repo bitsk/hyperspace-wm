@@ -29,6 +29,12 @@ pub(super) fn root_of<'a>(nodes: &'a BTreeMap<String, Node>, id: &str) -> Option
 }
 
 impl Navigation {
+    pub(super) fn keyboard_visible(&self) -> bool {
+        self.order
+            .iter()
+            .any(|entry| entry.route.layer == PanelLayer::Keyboard)
+    }
+
     pub fn remove(&mut self, owner: u64) {
         self.order.retain(|entry| entry.owner != owner);
     }
@@ -144,9 +150,13 @@ impl Desktop {
     }
 
     pub(super) fn commit_navigation(&mut self, p: &Peer, nodes: &BTreeMap<String, Node>) {
+        let had_keyboard = self.navigation.keyboard_visible();
         self.navigation.order.retain(|e| {
             e.owner != p.id || nodes.get(&e.root).is_some_and(|n| n.navigation.is_some())
         });
+        if had_keyboard && !self.navigation.keyboard_visible() {
+            self.applet_input = None;
+        }
         self.hovers
             .retain(|_, (id, node)| *id != p.id || !Navigation::changed_root(p, nodes, node));
         for n in nodes.values() {

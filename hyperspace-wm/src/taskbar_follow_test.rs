@@ -661,6 +661,8 @@ fn managed_input_uses_the_committed_panel_and_keeps_the_keyboard_clear() {
     let mut d = interaction_desktop();
     d.set_panel_field([38., 22.]).unwrap();
     let mut scene = Scene::new([760., 700.], [0.76, 0.7], [0., 1.5, -1.72], "world_locked");
+    scene.policy = taskbar::POLICY.to_string();
+    scene.push(Widget::button("tray", [10., 10., 52., 52.], "", "open", "dock.pill"));
     let route = PanelRoute::new(PanelLayer::Quick, &["wifi", "detail"], false);
     scene.push(Widget::horizon_panel("center", [760., 700.], [0.76, 0.7], -10., 10., 1.72)
         .managed("control", route.clone()));
@@ -682,7 +684,9 @@ fn managed_input_uses_the_committed_panel_and_keeps_the_keyboard_clear() {
     let page = bounds("center");
     let keys = bounds("keys");
     assert!(page[0] < 11. && page[1] > keys[0] && keys[1] > -11.);
+    assert!(d.node_frame(&p, &p.nodes["tray"]).is_some());
     d.commit_navigation(&p, &p.nodes);
+    assert!(d.node_frame(&p, &p.nodes["tray"]).is_none());
     d.peers.insert(2, p);
     d.controller_back().unwrap();
     let command = client.recv(100).unwrap().unwrap().message;
@@ -693,6 +697,7 @@ fn managed_input_uses_the_committed_panel_and_keeps_the_keyboard_clear() {
     nodes.remove("keys");
     nodes.get_mut("center").unwrap().navigation.as_mut().unwrap().modal = true;
     d.commit_navigation(&p, &nodes);
+    assert!(d.node_frame(&p, &nodes["tray"]).is_some());
     p.nodes = nodes;
     d.peers.insert(2, p);
     d.host_key(1, true).unwrap();

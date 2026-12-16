@@ -283,7 +283,11 @@ impl Desktop {
     }
 
     fn node_layout(&self, p: &Peer, node: &Node) -> Option<(Frame, [f32; 4], f32, bool)> {
-        if !node.visible || node.kind == "Group" {
+        // All three islands share the keyboard band. Retire paint and hit
+        // geometry together until text input releases the band.
+        if !node.visible || node.kind == "Group"
+            || (self.navigation.keyboard_visible() && Self::node_policy(p, node) == taskbar::POLICY)
+        {
             return None;
         }
         let mut rect = node.rect;
