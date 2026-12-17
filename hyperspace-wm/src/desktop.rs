@@ -1537,6 +1537,12 @@ impl Desktop {
                 let layout_changed = if let Some(w) = self.windows.get_mut(&k) {
                     w.update_protocol_state(state)
                 } else {
+                    // Initial size belongs to the new independent window only.
+                    let scale = match (state["window_controls"].as_bool(), state["initial_size"].as_str()) {
+                        (Some(true), Some("small")) => 0.8,
+                        (Some(true), Some("large")) => 1.2,
+                        _ => 1.0,
+                    };
                     self.windows.insert(
                         k.clone(),
                         Window {
@@ -1548,7 +1554,7 @@ impl Desktop {
                             position: [0.; 3],
                             rotation: [0.; 3],
                             placed: false,
-                            size: [1.59, 1.1],
+                            size: [1.59 * scale, 1.1 * scale],
                             frame: 0,
                             last_submission: 0,
                             opaque: false,
@@ -1959,6 +1965,7 @@ impl Desktop {
                     Skin::LightOnly => "light_only",
                 };
                 p.send(&self.session, "SpatialSettings", request, json!({
+                    "taskbar_mode": self.taskbar_follow.mode(),
                     "theme": self.aether_theme, "presets": self.aether_presets,
                     "skin": skin, "fullscreen_convergence": self.fullscreen_convergence,
                     "device_capability_profile": self.device_profile,
