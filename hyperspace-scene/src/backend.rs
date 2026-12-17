@@ -49,24 +49,30 @@ impl<'a> CompanionScene<'a> {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum FormFactor {
     StandaloneHmd,
     WirelessStreamHmd,
     TetheredArGlasses,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum TrackingDof {
+    #[serde(rename = "3dof")]
     Three,
+    #[serde(rename = "6dof")]
     Six,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum BlendMode {
     Opaque,
     AlphaBlend,
     Additive,
 }
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Input {
     Controller,
     Hand,
@@ -75,16 +81,20 @@ pub enum Input {
     HostKeyboardPointer,
     Touchpad,
 }
+#[derive(serde::Serialize)]
 pub struct DeviceCapabilityProfile {
     pub form_factor: FormFactor,
     pub tracking_dof: TrackingDof,
+    #[serde(rename = "fov_horizontal_deg")]
     pub horizontal: FieldOfView,
+    #[serde(rename = "fov_vertical_deg")]
     pub vertical: FieldOfView,
     pub supported_blend_modes: Vec<BlendMode>,
     pub input_capabilities: Vec<Input>,
 }
 
-#[derive(Debug, Copy, Clone)]
+#[derive(Debug, Copy, Clone, serde::Serialize)]
+#[serde(transparent)]
 pub struct FieldOfView(f64);
 impl FieldOfView {
     pub fn degrees(angle: f64) -> Result<Self, &'static str> {
