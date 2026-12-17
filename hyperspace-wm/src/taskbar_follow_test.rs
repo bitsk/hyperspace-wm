@@ -669,6 +669,8 @@ fn squeeze_moves_and_scales_without_client_click_and_hover_scroll_owns_target() 
     let origin = [-0.12, 1.5, 0.];
     let initial = d.windows["test:1"].position;
     let size = d.windows["test:1"].size;
+    assert!(matches!(d.scroll_target(origin, ray), Some(ScrollTarget::Surface(key)) if key == "test:1"));
+    assert!(d.scroll_target([3., 1.5, 0.], ray).is_none());
     d.ray_squeeze(origin, ray, "press", "debug_ray:left")
         .unwrap();
     assert!(matches!(
@@ -678,6 +680,7 @@ fn squeeze_moves_and_scales_without_client_click_and_hover_scroll_owns_target() 
     d.ray_squeeze([0.12, 1.5, 0.], ray, "press", "debug_ray:right")
         .unwrap();
     assert!(d.bimanual.contains_key("test:1"));
+    assert!(d.scroll_target([1.2, 1.5, 0.], ray).is_none());
     d.ray_squeeze([0.25, 1.5, 0.], ray, "drag", "debug_ray:right")
         .unwrap();
     assert!(d.windows["test:1"].size[0] > size[0]);
@@ -707,6 +710,30 @@ fn squeeze_moves_and_scales_without_client_click_and_hover_scroll_owns_target() 
     assert_eq!(d.focus.as_deref(), Some("test:2"));
     assert!(inputs(&d).is_empty());
     d.cancel("test complete");
+}
+
+#[test]
+fn fingertip_requires_an_approach_and_cancels_a_sideways_escape() {
+    let mut d = interaction_desktop();
+    let mut scene = Scene::new([200., 100.], [0.2, 0.1], [0., 1.5, -0.35], "world_locked");
+    scene.push(Widget::button("test", [0., 0., 200., 100.], "test", "test", "button.secondary"));
+    d.peers.insert(1, peer(&d, 1, scene));
+    let source = "controller_ray:left";
+    let mut state = ButtonPoke::default();
+    let mut poke = |d: &mut Desktop, x, z| {
+        d.poke_button(&mut state, source, [x, 1.5, z], [0., 0., -0.07]).unwrap();
+        d.has_pointer_capture(source)
+    };
+    assert!(!poke(&mut d, 0., -0.35)); // Already touching at first sight.
+    assert!(!poke(&mut d, 0., -0.32));
+    assert!(poke(&mut d, 0., -0.351));
+    assert!(poke(&mut d, 0., -0.343)); // Contact jitter.
+    assert!(!poke(&mut d, 0.15, -0.35));
+    assert!(!poke(&mut d, 0., -0.35));
+    assert!(!poke(&mut d, 0., -0.32));
+    assert!(poke(&mut d, 0., -0.35));
+    assert!(!poke(&mut d, 0., -0.32));
+    assert!(inputs(&d).is_empty());
 }
 
 #[test]

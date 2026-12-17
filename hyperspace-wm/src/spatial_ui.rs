@@ -19,6 +19,7 @@ enum Source {
     Shadow(Box<Source>),
 }
 struct RayPick {
+    direct: bool,
     node: Option<(u64, String)>,
     target: Option<Target>,
     xy: [f32; 2],
@@ -1533,6 +1534,7 @@ impl Desktop {
                         (!matches!(draw.source, Source::Node(_, _) | Source::Window(_)))
                             .then(|| draw.id.clone());
                     pick = Some(RayPick {
+                        direct,
                         node: match &draw.source {
                             Source::Node(id, n) => Some((*id, n.clone())),
                             _ => None,
@@ -1585,6 +1587,73 @@ impl Desktop {
                 p.target.as_ref().map(|target| (target, p.xy, p.distance))
             }));
         }
+    }
+
+    // Project through the fingertip from the eye. This keeps nearer occluders
+    // and rounded corners authoritative even after crossing the button plane.
+    fn fingertip_button(
+        &self,
+        tip: [f32; 3],
+        axis: [f32; 3],
+    ) -> Option<(u64, String, [f32; 2], f32)> {
+        let (eye, _) = self.horizon_head?;
+        let offset = sub(sub(tip, self.ui_offset), eye);
+        let distance = dot(offset, offset).sqrt();
+        if !(0.10..0.49).contains(&distance) || dot(axis, axis) < 0.02 * 0.02 {
+            return None;
+        }
+        let direction = scale(offset, distance.recip());
+        let hit = self.nearest_ray_pick(eye, direction)?;
+        let Target::Node(owner, node) = hit.target? else { return None };
+        if owner == super::trusted_gate::PANEL_OWNER || !hit.direct || hit.distance >= 0.45
+            || self.peers[&owner].nodes[&node].kind != "Button"
+            || dot(axis, hit.normal) > -0.55 * dot(axis, axis).sqrt()
+        {
+            return None;
+        }
+        let gap = (distance - hit.distance) * dot(direction, hit.normal);
+        (-0.04..=0.055).contains(&gap).then_some((owner, node, hit.xy, gap))
+    }
+
+    pub fn poke_button(
+        &mut self,
+        state: &mut ButtonPoke,
+        source: &str,
+        tip: [f32; 3],
+        axis: [f32; 3],
+    ) -> Result<bool> {
+        let enabled = self.focused && self.ui_anchor_ready && !self.physical_approval_pending()
+            && self.captures.keys().all(|s| state.down && s == source);
+        let hit = if enabled { self.fingertip_button(tip, axis) } else { None };
+        let same = hit.as_ref().zip(state.target.as_ref())
+            .is_some_and(|((owner, node, ..), (id, key))| owner == id && node == key);
+        if state.down && (!same || !self.has_pointer_capture(source)) {
+            self.cancel_pointer(source, "fingertip left button");
+            *state = ButtonPoke::default();
+            return Ok(true);
+        }
+        let Some((owner, node, xy, gap)) = hit else {
+            state.target = None;
+            return Ok(false);
+        };
+        let phase = if state.down {
+            if gap < 0.014 { return Ok(true); }
+            state.down = false;
+            "release"
+        } else if same && gap <= 0.003 {
+            state.down = true;
+            "press"
+        } else {
+            if !same {
+                state.target = None;
+                if gap >= 0.014 {
+                    state.target = Some((owner, node.to_owned()));
+                }
+            }
+            "hover"
+        };
+        self.pointer(Some((Target::Node(owner, node), xy)), phase, source)?;
+        Ok(true)
     }
 
     /// Unlike a controller wheel, an optical stroke must start on a visible

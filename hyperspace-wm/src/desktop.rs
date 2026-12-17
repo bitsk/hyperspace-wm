@@ -35,6 +35,13 @@ pub enum ScrollTarget {
     Panel(u64, String),
 }
 
+/// A fingertip must approach, touch and withdraw from the same visible button.
+#[derive(Default)]
+pub struct ButtonPoke {
+    target: Option<(u64, String)>,
+    down: bool,
+}
+
 pub const HOST_POINTER_SOURCE: &str = "host_pointer";
 
 /// The built-in UKUI tokens are immutable. `Theme::default()` parses its JSON on
@@ -2616,6 +2623,20 @@ impl Desktop {
             self.peers.remove(&IMMERSIVE_MENU);
             self.changed();
         }
+    }
+
+    pub fn hand_menu_eye(&self) -> Option<[f32; 3]> {
+        if !self.focused || !self.ui_anchor_ready || !self.captures.is_empty() || self.physical_approval_pending() {
+            return None;
+        }
+        self.horizon_head.map(|(eye, _)| hyperspace_scene::spatial::add(eye, self.ui_offset))
+    }
+
+    pub fn toggle_hand_menu(&mut self) -> Result<()> {
+        if self.hand_menu_eye().is_some() && !self.toggle_immersive_menu()? {
+            self.to_endpoint("system_ui", "ComponentCommand", json!({"panel":"control","intent":"toggle"}))?;
+        }
+        Ok(())
     }
 
     pub fn toggle_immersive_menu(&mut self) -> Result<bool> {
