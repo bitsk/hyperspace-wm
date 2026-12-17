@@ -2799,7 +2799,7 @@ impl Desktop {
         let p = self.peers.get(&id).context("component gone")?;
         let n = p.nodes.get(node).context("target gone")?;
         if phase == "release" && n.action_id == "entry" && n.enabled && p.role == Some(Role::SpatialApplet)
-            && p.endpoint == "xr-zhiwei" && local[0] >= 0. && local[1] >= 0.
+            && matches!(p.endpoint.as_str(), "xr-zhiwei" | "xr-settings") && local[0] >= 0. && local[1] >= 0.
             && local[0] <= n.rect[2] && local[1] <= n.rect[3]
         {
             self.to_endpoint("system_ui","ComponentCommand",json!({"panel":"keyboard","intent":"show"}))?;
