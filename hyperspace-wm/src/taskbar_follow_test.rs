@@ -769,6 +769,11 @@ fn component_scroll_requires_hovered_panel_threshold_and_cooldown() {
         .unwrap()
     );
     assert_eq!(count(&d), 2);
+    // Wheel and stick share the same target selection and never scroll behind a panel.
+    d.controller_scroll_at("mouse", [0., 1.6, 0.], [0., 0., -1.], [0., 12.]).unwrap();
+    assert_eq!(count(&d), 4);
+    d.controller_scroll_at("mouse", [0., 1.6, 0.], [0., 0., -1.], [0., 12.]).unwrap();
+    assert_eq!(count(&d), 4);
 }
 
 #[test]

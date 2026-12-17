@@ -1700,9 +1700,14 @@ impl Desktop {
         {
             return Ok(true);
         }
+        self.scroll_panel(source, owner, &node, axis)?;
+        Ok(true)
+    }
+
+    fn scroll_panel(&mut self, source: &str, owner: u64, node: &str, axis: f32) -> Result<()> {
         let peer = &self.peers[&owner];
         let mut parents = BTreeSet::new();
-        let mut parent = node.as_str();
+        let mut parent = node;
         for _ in 0..512 {
             if parent == "root" {
                 break;
@@ -1713,15 +1718,13 @@ impl Desktop {
             };
             parent = &n.parent_id;
         }
-        let ids = if axis > 0. {
-            ["page-next", "wifi-next"]
+        let id = if axis > 0. {
+            xr_spatial_kit::page::NEXT
         } else {
-            ["page-prev", "wifi-prev"]
+            xr_spatial_kit::page::PREV
         };
-        let target = ids
-            .iter()
-            .filter_map(|id| peer.nodes.get(*id))
-            .find(|n| {
+        let target = peer.nodes.get(id)
+            .filter(|n| {
                 n.visible
                     && n.enabled
                     && parents.contains(n.parent_id.as_str())
@@ -1734,7 +1737,7 @@ impl Desktop {
                 self.pointer(Some((Target::Node(owner, node.clone()), xy)), phase, source)?;
             }
         }
-        Ok(true)
+        Ok(())
     }
 
     fn host_pointer_blocked(&self, source: &str) -> bool {
@@ -1770,7 +1773,15 @@ impl Desktop {
             .and_then(|p| p.target.as_ref())
             .and_then(|t| self.target_surface(t));
         // A UI/occluding panel consumes the ray, never scroll a window behind it.
-        if pick.is_some() && hovered.is_none() {
+        if let Some(hit) = &pick && hovered.is_none() {
+            let axis = if delta[1] != 0. { delta[1] } else { delta[0] };
+            if let Some((owner, node)) = &hit.node
+                && axis != 0.
+                && self.captures.is_empty()
+                && !self.last_page.get(source).is_some_and(|t| t.elapsed() < Duration::from_millis(60))
+            {
+                self.scroll_panel(source, *owner, node, axis)?;
+            }
             return Ok(());
         }
         let Some(key) = hovered.clone().or_else(|| self.focus.clone()) else {
