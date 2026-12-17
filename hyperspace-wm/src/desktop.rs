@@ -28,6 +28,13 @@ use xr_spatial_kit::Theme;
 #[path = "placement.rs"]
 mod placement;
 
+/// Identity under a scroll gesture, including embedded Wayland surfaces.
+#[derive(PartialEq, Eq)]
+pub enum ScrollTarget {
+    Surface(String),
+    Panel(u64, String),
+}
+
 pub const HOST_POINTER_SOURCE: &str = "host_pointer";
 
 /// The built-in UKUI tokens are immutable. `Theme::default()` parses its JSON on

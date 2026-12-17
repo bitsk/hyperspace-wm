@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen12) unstable; urgency=medium
+
+  * Identify visible scroll targets for captured optical gestures.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Thu, 17 Dec 2026 23:59:37 +0800
+
 hyperspace-wm (1.0.0~lumen11) unstable; urgency=medium
 
   * Apply initial spatial window sizes and expose taskbar position.

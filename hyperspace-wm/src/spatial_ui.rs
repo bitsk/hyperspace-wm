@@ -1587,6 +1587,23 @@ impl Desktop {
         }
     }
 
+    /// Unlike a controller wheel, an optical stroke must start on a visible
+    /// surface or panel and may never fall through to the focused window.
+    pub fn scroll_target(&self, origin: [f32; 3], direction: [f32; 3]) -> Option<ScrollTarget> {
+        if !self.ui_anchor_ready
+            || !self.focused
+            || !self.captures.is_empty()
+            || self.physical_approval_pending()
+        {
+            return None;
+        }
+        let pick = self.nearest_ray_pick(sub(origin, self.ui_offset), direction)?;
+        if let Some(key) = pick.target.as_ref().and_then(|t| self.target_surface(t)) {
+            return Some(ScrollTarget::Surface(key));
+        }
+        pick.node.map(|(owner, node)| ScrollTarget::Panel(owner, node))
+    }
+
     pub fn pointer_target(
         &self,
         source: &str,
