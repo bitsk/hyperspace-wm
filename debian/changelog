@@ -1,3 +1,9 @@
+hyperspace-wm (1.0.0~lumen13) unstable; urgency=medium
+
+  * Check contact against the same nearby visible button through release.
+
+ -- openKylin XR SIG <xr@lists.openkylin.top>  Fri, 18 Dec 2026 00:05:47 +0800
+
 hyperspace-wm (1.0.0~lumen12) unstable; urgency=medium
 
   * Identify visible scroll targets for captured optical gestures.
